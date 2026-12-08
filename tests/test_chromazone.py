@@ -54,6 +54,7 @@ async def test_mqbp20ux(mqbp20ux: SpaServer, caplog: pytest.LogCaptureFixture) -
                 spa.chromazone is not None
                 and spa.chromazone.raw_configuration is not None
                 and spa.chromazone.palette is not None
+                and len(spa.chromazone.zones) == 3
             )
         )
         chromazone = spa.chromazone
