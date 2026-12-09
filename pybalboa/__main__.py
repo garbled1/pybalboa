@@ -106,8 +106,12 @@ async def connect_and_listen(
             print(f"Filter cycle 2 running: {spa.filter_cycle_2_running}")
             print()
 
-            for _ in range(30):  # Chromazone status arrives about once a second
-                if (cz := spa.chromazone) and cz.raw_configuration and cz.raw_palette:
+            # Chromazone status arrives about once a second, with the spa status;
+            # configuration and palette follow it
+            for tick in range(30):
+                if (cz := spa.chromazone) is None and tick >= 15:
+                    break  # no Chromazone status - not fitted
+                if cz and cz.raw_configuration and cz.raw_palette:
                     break
                 await asyncio.sleep(0.1)
             print_chromazone(spa)

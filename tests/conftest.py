@@ -126,6 +126,9 @@ def spa_server_factory() -> Callable[[int, str], AsyncGenerator[SpaServer, None]
     return _factory
 
 
+CHROMAZONE_REQUESTS = {0x00: "chromazone_configuration", 0x01: "chromazone_palette"}
+
+
 class SpaServer:
     """Test server that simulates a spa device."""
 
@@ -134,6 +137,8 @@ class SpaServer:
         self.port = port
         self.messages = messages
         self.received_messages: list[bytes] = []
+        # number of replies to leave out, per message key
+        self.drop_replies: dict[str, int] = {}
 
     async def start_server(self) -> None:
         """Start the async TCP server."""
@@ -165,8 +170,11 @@ class SpaServer:
                     message += MESSAGE_DELIMETER_BYTE.hex() * 2 + chromazone
             elif message_type == MessageType.CHROMAZONE_COMMAND:
                 if data[4] == 0x0E:  # configuration (00) or palette (01) request
-                    key = ("chromazone_configuration", "chromazone_palette")[data[6]]
-                    message = self.messages.get(key)
+                    key = CHROMAZONE_REQUESTS.get(data[6])
+                    if key and self.drop_replies.get(key, 0):
+                        self.drop_replies[key] -= 1  # simulate a lost reply
+                    elif key:
+                        message = self.messages.get(key)
             elif message_type == MessageType.DEVICE_PRESENT:
                 message = self.messages["module_identification"]
             elif message_type == MessageType.REQUEST:

@@ -20,7 +20,17 @@ Wi-Fi channel like any other status message.
     RGB         the colour the zone shows right now (changes while an effect runs)
 
 A zone set up as a status indicator (e.g. "Status Pro") reports mode 00 while
-showing a colour (green = spa OK); it is not a light.
+showing a colour (green = spa OK); it is not a light. A zone whose capability
+(see 0x33) says it is in use is always a light, even while off.
+
+A zone counts as a light once the 18-byte configuration says it is in use, or
+once it has been seen lit. Without that configuration (the 14-byte layout, or a
+spa that never replies) a zone that is off at connect is not in ``lights`` yet;
+it is added when it is first turned on, with an update event.
+
+While an effect runs, the RGB changes about once a second. The zone is updated
+but no change is reported for that alone, so ``rgb`` during an effect is a
+snapshot.
 
 0x33 - configuration, sent in reply to a 0x31 ``0e 00 00`` request. Two layouts
 are known::
@@ -50,7 +60,7 @@ Raw configuration and palette bytes are kept (``raw_configuration``,
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .enums import ChromazoneEffect
 
@@ -61,6 +71,7 @@ RGB = tuple[int, int, int]
 CHROMAZONE_ZONES = ("A", "B", "C")
 STATUS_LENGTH = 19
 PALETTE_LENGTH = 25
+MIN_CONFIGURATION_LENGTH = 14
 NAMED_CONFIGURATION_LENGTH = 18
 
 MODE_OFF = 0x00
@@ -188,7 +199,7 @@ class Chromazone:
 
     @property
     def lights(self) -> list[ChromazoneZone]:
-        """Return the zones that are lights."""
+        """Return the zones that are lights (see the module docstring for when)."""
         return [zone for zone in self._zones.values() if zone.is_light]
 
     @property
@@ -220,7 +231,7 @@ class Chromazone:
             ]
             if mode != MODE_OFF:
                 self._seen_lit.add(zone_id)
-                if mode != 1:  # anything but palette colour 1 (white) shows colour
+                if not red == green == blue:  # showing a colour, not white
                     self._seen_color.add(zone_id)
             elif brightness and (red or green or blue):
                 self._indicators.add(zone_id)
@@ -230,6 +241,13 @@ class Chromazone:
 
     def update_configuration(self, data: bytes) -> bool:
         """Process a 0x33 configuration payload. Return True if it changed."""
+        if len(data) < MIN_CONFIGURATION_LENGTH:
+            _LOGGER.debug(
+                "%s ## short Chromazone configuration: %s",
+                self._log_prefix,
+                data.hex(" "),
+            )
+            return False
         if data == self._raw_configuration:
             return False
         self._raw_configuration = bytes(data)
@@ -280,10 +298,11 @@ class Chromazone:
         self, zone_id: str, mode: int, speed: int, brightness: int, rgb: RGB
     ) -> ChromazoneZone:
         capability = self._capabilities.get(zone_id, 0)
-        is_indicator = zone_id in self._indicators and zone_id not in self._seen_lit
-        is_light = not is_indicator and (
-            zone_id in self._seen_lit or bool(capability & CAPABILITY_IN_USE)
+        in_use = bool(capability & CAPABILITY_IN_USE)
+        is_indicator = (
+            zone_id in self._indicators and zone_id not in self._seen_lit and not in_use
         )
+        is_light = not is_indicator and (zone_id in self._seen_lit or in_use)
         if capability:
             supports_color: bool | None = bool(capability & CAPABILITY_COLOR)
         elif zone_id in self._seen_color:
@@ -303,7 +322,10 @@ class Chromazone:
         )
 
     def _store(self, zone: ChromazoneZone, force: bool = False) -> bool:
-        """Store a zone (rebuilding derived fields when forced); log notable changes."""
+        """Store a zone (rebuilding derived fields when forced).
+
+        Return True if it changed, other than only its colour during an effect.
+        """
         if force:
             zone = self._build(
                 zone.zone, zone.mode, zone.speed, zone.brightness, zone.rgb
@@ -312,13 +334,12 @@ class Chromazone:
         if old == zone:
             return False
         self._zones[zone.zone] = zone
-        # an effect changes the colour every second - only log the rest
+        # an effect changes the colour every second - keep it, don't report it
         if (
-            old is None
-            or force
-            or (old.mode, old.speed, old.brightness, old.name, old.is_light)
-            != (zone.mode, zone.speed, zone.brightness, zone.name, zone.is_light)
-            or (zone.effect is None and old.rgb != zone.rgb)
+            old is not None
+            and zone.effect is not None
+            and replace(old, rgb=zone.rgb) == zone
         ):
-            _LOGGER.debug("%s -- Chromazone %s", self._log_prefix, zone.describe())
+            return False
+        _LOGGER.debug("%s -- Chromazone %s", self._log_prefix, zone.describe())
         return True

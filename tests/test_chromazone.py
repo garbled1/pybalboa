@@ -10,7 +10,7 @@ from collections.abc import Callable
 
 import pytest
 
-from pybalboa import Chromazone, ChromazoneZone, SpaClient
+from pybalboa import Chromazone, ChromazoneZone, SpaClient, client
 from pybalboa.chromazone import CHROMAZONE_ZONE_NAMES
 from pybalboa.client import EVENT_UPDATE
 from pybalboa.enums import ChromazoneEffect, MessageType
@@ -145,8 +145,13 @@ async def test_no_chromazone(bfbp20s: SpaServer) -> None:
     """A spa without Chromazone has no chromazone."""
     async with SpaClient(HOST, bfbp20s.port) as spa:
         assert await spa.async_configuration_loaded()
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(1.5)  # at least one status message
         assert spa.chromazone is None
+    # spas without Chromazone status are never asked for its configuration
+    assert not any(
+        message[3] == MessageType.CHROMAZONE_COMMAND
+        for message in bfbp20s.received_messages
+    )
 
 
 def test_three_colour_zones() -> None:
@@ -233,3 +238,104 @@ def test_status_and_names() -> None:
     chromazone.update_status(bytes.fromhex("0112010064ff0000010064ffffff000000000000"))
     assert chromazone.zones["A"].effect is None
     assert "mode 12" in chromazone.zones["A"].describe()
+
+
+def chromazone_requests(server: SpaServer, part: int) -> int:
+    """Return how many configuration (0) or palette (1) requests the server got."""
+    return sum(
+        1
+        for message in server.received_messages
+        if message[3] == MessageType.CHROMAZONE_COMMAND
+        and message[4:7] == bytes((0x0E, 0x00, part))
+    )
+
+
+@pytest.mark.asyncio
+async def test_lost_palette_is_requested_again(
+    mqbp20ux: SpaServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost palette reply is asked for again, without the configuration."""
+    monkeypatch.setattr(client, "CHROMAZONE_REQUEST_INTERVAL", 1)
+    mqbp20ux.drop_replies["chromazone_palette"] = 1
+    async with SpaClient(HOST, mqbp20ux.port) as spa:
+        await wait_for(
+            lambda: spa.chromazone is not None and spa.chromazone.palette is not None,
+            timeout=6,
+        )
+        assert chromazone_requests(mqbp20ux, 0) == 1
+        assert chromazone_requests(mqbp20ux, 1) == 2
+
+
+@pytest.mark.asyncio
+async def test_requests_are_limited(
+    mqbp20ux_status_pro: SpaServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spa that never replies is asked a limited number of times."""
+    monkeypatch.setattr(client, "CHROMAZONE_REQUEST_INTERVAL", 1)
+    monkeypatch.setattr(client, "CHROMAZONE_REQUEST_ATTEMPTS", 2)
+    async with SpaClient(HOST, mqbp20ux_status_pro.port):
+        await wait_for(
+            lambda: chromazone_requests(mqbp20ux_status_pro, 0) == 2, timeout=6
+        )
+        await asyncio.sleep(1.5)  # at least one more status message
+        assert chromazone_requests(mqbp20ux_status_pro, 0) == 2
+        assert chromazone_requests(mqbp20ux_status_pro, 1) == 2
+
+
+def test_capability_wins_over_indicator() -> None:
+    """A light that is off but reports a colour is still a light if in use."""
+    configuration = bytes.fromhex("0e0083810000000000000501060604131407")
+    status_b_off = bytes.fromhex(
+        # zone A palette colour 7, B off (brightness 22, white), C indicator
+        "01070064ff6400000016ffffff00006400ff00"
+    )
+
+    # configuration before status
+    chromazone = Chromazone()
+    chromazone.update_configuration(configuration)
+    chromazone.update_status(status_b_off)
+    assert chromazone.zones["B"].is_light and not chromazone.zones["B"].is_on
+    assert not chromazone.zones["B"].is_indicator
+    assert chromazone.zones["C"].is_indicator
+
+    # status before configuration
+    chromazone = Chromazone()
+    chromazone.update_status(status_b_off)
+    assert chromazone.zones["B"].is_indicator
+    chromazone.update_configuration(configuration)
+    zone_b = chromazone.zones["B"]
+    assert zone_b.is_light and not zone_b.is_indicator
+    assert [zone.zone for zone in chromazone.lights] == ["A", "B"]
+
+
+def test_colour_from_rgb() -> None:
+    """Colour support is decided from the colour shown, not the mode number."""
+    chromazone = Chromazone()
+    # palette colour 1 changed to red; custom colour set to white
+    chromazone.update_status(bytes.fromhex("01010064ff0000090064ffffff000000000000"))
+    assert chromazone.zones["A"].supports_color is True
+    assert chromazone.zones["B"].supports_color is None
+
+
+def test_short_configuration_is_ignored() -> None:
+    """A truncated configuration is not stored."""
+    chromazone = Chromazone()
+    assert not chromazone.update_configuration(b"")
+    assert not chromazone.update_configuration(bytes.fromhex("0e0083810000"))
+    assert chromazone.raw_configuration is None
+
+
+def test_effect_colour_is_not_reported() -> None:
+    """While an effect runs, a colour-only change is kept but not reported."""
+    chromazone = Chromazone()
+    assert chromazone.update_status(
+        bytes.fromhex("01101864ff0000000000000000000000000000")
+    )
+    assert not chromazone.update_status(
+        bytes.fromhex("011018640000ff000000000000000000000000")
+    )
+    assert chromazone.zones["A"].rgb == (0, 0, 0xFF)
+    # a speed change is reported
+    assert chromazone.update_status(
+        bytes.fromhex("011002640000ff000000000000000000000000")
+    )
