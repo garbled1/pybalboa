@@ -91,8 +91,12 @@ class EventMixin:
 
     def emit(self, event_name: str, *args: Any, **kwargs: dict[str, Any]) -> None:
         """Run all callbacks for an event."""
-        for listener in self._listeners.get(event_name, []):
-            listener(*args, **kwargs)
+        # Iterate over a copy so a listener can unsubscribe while being called.
+        for listener in list(self._listeners.get(event_name, [])):
+            try:
+                listener(*args, **kwargs)
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Error in %s listener %s", event_name, listener)
 
 
 class SpaControl(EventMixin):
