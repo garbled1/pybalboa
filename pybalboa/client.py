@@ -17,6 +17,7 @@ from .enums import (
     HeatState,
     LowHighRange,
     MessageType,
+    ReminderType,
     SettingsCode,
     SpaState,
     TemperatureUnit,
@@ -185,6 +186,7 @@ class SpaClient(EventMixin):
         self._filter_cycle_2_running: bool = False
         self._heat_state: HeatState = HeatState.OFF
         self._is_24_hour: bool = False
+        self._reminder: ReminderType = ReminderType.NONE
         self._state: SpaState = SpaState.UNKNOWN
         self._time_hour: int = 0
         self._time_minute: int = 0
@@ -327,6 +329,11 @@ class SpaClient(EventMixin):
     def pump_count(self) -> int:
         """Return the number of pumps."""
         return self._pump_count
+
+    @property
+    def reminder(self) -> ReminderType:
+        """Return the reminder shown on the spa panel, if any."""
+        return self._reminder
 
     @property
     def software_version(self) -> str | None:
@@ -849,12 +856,13 @@ class SpaClient(EventMixin):
         Byte  | Data
         ---------------------------
         00    | spa state ?
-        01    | initialization mode ?
+        01    | initialization mode (0x03 = reminder)
         02    | current temperature
         03    | current hour
         04    | current minute
         05    | heat mode
-        06-08 | ? ? ?
+        06    | reminder type, when initialization mode is 0x03
+        07-08 | ? ?
         09    | temperature scale, time format, filter mode, accessibility type
         10    | temperature range, heating
         11    | pumps 1-4
@@ -874,6 +882,7 @@ class SpaClient(EventMixin):
 
         self._previous_status = data
         self._state = SpaState(data[0])
+        self._reminder = ReminderType(data[6]) if data[1] == 0x03 else ReminderType.NONE
         self._time_hour = data[3]
         self._time_minute = data[4]
         if not reprocess:
@@ -1076,6 +1085,12 @@ class SpaClient(EventMixin):
     async def __aexit__(self, *exctype: object) -> None:
         """Disconnect."""
         await self.disconnect()
+
+    async def clear_notifications(self) -> None:
+        """Clear the spa's active notifications and reminders."""
+        await self.send_message(
+            MessageType.TOGGLE_STATE, ToggleItemCode.CLEAR_NOTIFICATION
+        )
 
     async def configure_filter_cycle(
         self,

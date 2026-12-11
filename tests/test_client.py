@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 import pytest
 
 from pybalboa import SpaClient
+from pybalboa.control import EventMixin
 from pybalboa.enums import (
     AccessibilityType,
     HeatMode,
@@ -18,8 +19,10 @@ from pybalboa.enums import (
     MessageType,
     OffLowHighState,
     OffOnState,
+    ReminderType,
     SettingsCode,
     TemperatureUnit,
+    ToggleItemCode,
 )
 from pybalboa.exceptions import SpaMessageError
 from pybalboa.utils import localnow
@@ -648,3 +651,114 @@ async def test_monitor_survives_connect_error() -> None:
     ):
         await spa._monitor()
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_clear_notifications() -> None:
+    """Clearing notifications sends the clear notification toggle."""
+    spa = SpaClient(HOST)
+    with patch.object(spa, "send_message") as send_message:
+        await spa.clear_notifications()
+    send_message.assert_awaited_once_with(
+        MessageType.TOGGLE_STATE, ToggleItemCode.CLEAR_NOTIFICATION
+    )
+
+
+def test_emit_isolates_listener_errors(caplog: pytest.LogCaptureFixture) -> None:
+    """A failing listener is logged and does not stop the remaining listeners."""
+    events = EventMixin()
+    calls: list[str] = []
+
+    def bad() -> None:
+        calls.append("bad")
+        raise RuntimeError("boom")
+
+    events.on("update", bad)
+    events.on("update", lambda: calls.append("good"))
+
+    with caplog.at_level("ERROR", logger="pybalboa.control"):
+        events.emit("update")
+
+    assert calls == ["bad", "good"]
+    assert any(r.exc_info and "update listener" in r.message for r in caplog.records)
+
+
+def test_emit_allows_unsubscribe_during_emit() -> None:
+    """A listener that unsubscribes itself does not cause the next one to be skipped."""
+    events = EventMixin()
+    calls: list[str] = []
+
+    def once() -> None:
+        calls.append("once")
+        unsubscribe()
+
+    unsubscribe = events.on("update", once)
+    events.on("update", lambda: calls.append("next"))
+
+    events.emit("update")
+    events.emit("update")
+
+    assert calls == ["once", "next", "next"]
+
+
+@pytest.mark.parametrize(
+    ("name", "reminder"),
+    [
+        ("bfbp20s", ReminderType.CLEAN_FILTER),
+        # a reminder code that is not documented anywhere yet
+        ("bp6013g1", ReminderType.UNKNOWN),
+        ("bp501g1", ReminderType.NONE),
+        ("lpi501st", ReminderType.NONE),
+        ("mxbp20", ReminderType.NONE),
+    ],
+)
+def test_reminder_from_fixtures(name: str, reminder: ReminderType) -> None:
+    """Reminders are decoded from status bytes 1 and 6."""
+    fixture = Path(__file__).parent / "fixtures" / f"{name}.json"
+    spa = SpaClient(HOST)
+    spa._parse_status_update(
+        bytes.fromhex(json.loads(fixture.read_text())["status_update"])[4:-1]
+    )
+    assert spa.reminder == reminder
+
+
+@pytest.mark.parametrize(
+    ("mode", "reminder_type", "reminder"),
+    [
+        (0x00, 0x04, ReminderType.NONE),  # byte 6 ignored without a reminder
+        # rest mode with an unknown temperature, as seen on a real BFBP20S
+        (0x01, 0x26, ReminderType.NONE),
+        (0x03, 0x09, ReminderType.CHECK_SANITIZER),
+        (0x03, 0x0A, ReminderType.CHECK_PH),
+    ],
+)
+def test_reminder_requires_reminder_mode(
+    mode: int, reminder_type: int, reminder: ReminderType
+) -> None:
+    """Byte 6 is only read as a reminder when byte 1 says one is showing."""
+    fixture = Path(__file__).parent / "fixtures" / "bfbp20s.json"
+    status = bytearray(
+        bytes.fromhex(json.loads(fixture.read_text())["status_update"])[4:-1]
+    )
+    status[1] = mode
+    status[6] = reminder_type
+    spa = SpaClient(HOST)
+    spa._parse_status_update(bytes(status))
+    assert spa.reminder == reminder
+
+
+def test_emit_skips_listener_unsubscribed_during_emit() -> None:
+    """A listener unsubscribed by an earlier one is not called in the same emit."""
+    events = EventMixin()
+    calls: list[str] = []
+
+    def first() -> None:
+        calls.append("first")
+        unsubscribe_second()
+
+    events.on("update", first)
+    unsubscribe_second = events.on("update", lambda: calls.append("second"))
+
+    events.emit("update")
+
+    assert calls == ["first"]
