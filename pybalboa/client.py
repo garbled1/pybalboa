@@ -29,6 +29,7 @@ from .exceptions import (
     SpaMessageError,
 )
 from .utils import (
+    DEFAULT_READ_TIMEOUT,
     byte_parser,
     calculate_checksum,
     calculate_time,
@@ -59,12 +60,67 @@ class SpaClient(EventMixin):
     """Spa client."""
 
     def __init__(
-        self, host: str, port: int = DEFAULT_PORT, *, mac_address: str | None = None
+        self,
+        host: str,
+        port: int = DEFAULT_PORT,
+        *,
+        mac_address: str | None = None,
+        stale_after: float | None = None,
+        max_stale_windows: int = 3,
+        require_first_frame: bool = False,
+        first_frame_timeout: float | None = None,
+        backoff_initial: float = 1.0,
+        backoff_factor: float = 2.0,
+        backoff_max: float = 60.0,
     ) -> None:
-        """Initialize a spa client."""
+        """Initialize a spa client.
+
+        Resilience options (all opt-in):
+
+        stale_after:
+            If set, length in seconds of one silence window used to detect a
+            zombie socket. After ``max_stale_windows`` consecutive windows with
+            no data received (despite send_device_present pings), the writer is
+            closed so the connection monitor can reconnect. ``None`` disables
+            this tear-down entirely.
+        max_stale_windows:
+            Number of consecutive silent windows tolerated before tear-down.
+            At least 2, so the first ping has a full window to be answered.
+            Only meaningful when ``stale_after`` is set.
+        require_first_frame:
+            If True, ``connect()`` waits for the first spa frame to arrive
+            before declaring success. Modules that accept the TCP handshake
+            but never send data are rejected instead of treated as connected.
+        first_frame_timeout:
+            Seconds to wait for the first frame when ``require_first_frame`` is
+            True. Defaults to 15.
+        backoff_initial, backoff_factor, backoff_max:
+            Reconnect backoff parameters used by the internal monitor after
+            a failed reconnect attempt.
+
+        Raises ``ValueError`` if a resilience option is out of range.
+        """
+        if stale_after is not None and stale_after <= 0:
+            raise ValueError("stale_after must be greater than 0")
+        if max_stale_windows < 2:
+            raise ValueError("max_stale_windows must be at least 2")
+        if first_frame_timeout is not None and first_frame_timeout <= 0:
+            raise ValueError("first_frame_timeout must be greater than 0")
+        if backoff_initial <= 0 or backoff_max <= 0:
+            raise ValueError("backoff_initial and backoff_max must be greater than 0")
+        if backoff_factor < 1:
+            raise ValueError("backoff_factor must be at least 1")
         super().__init__()
         self._host = host
         self._port = port
+
+        self._stale_after = stale_after
+        self._max_stale_windows = max_stale_windows
+        self._require_first_frame = require_first_frame
+        self._first_frame_timeout = first_frame_timeout
+        self._backoff_initial = backoff_initial
+        self._backoff_factor = backoff_factor
+        self._backoff_max = backoff_max
 
         self._device_configuration_loaded = False
         self._filter_cycle_loaded = False
@@ -424,6 +480,12 @@ class SpaClient(EventMixin):
             )
             return False
 
+        # Stop the previous listener and close any connection left behind, so
+        # the old listener can't pick up the new reader and the old writer
+        # isn't leaked.
+        await cancel_task(self._listener)
+        await self._close_writer()
+
         _LOGGER.debug("%s -- establishing connection", self._host)
         try:
             self._reader, self._writer = await asyncio.wait_for(
@@ -436,59 +498,150 @@ class SpaClient(EventMixin):
             _LOGGER.error("%s ## error connecting: %s", self._host, ex)
         else:
             _LOGGER.debug("%s -- connected", self._host)
+            if self._require_first_frame:
+                try:
+                    if not await self._await_first_frame():
+                        return False
+                except BaseException:
+                    # cancelled or failed: don't leave a half-validated
+                    # connection that looks connected
+                    await self._close_writer()
+                    raise
             self._listener = asyncio.ensure_future(self._start_listener())
             asyncio.ensure_future(self.request_all_configuration(True))
-            await cancel_task(self._connection_monitor)
-
-            async def _monitor() -> None:
-                attempt = 0
-                while not self._disconnect:
-                    while self.connected:
-                        await asyncio.sleep(1)
-                    if not await self._connect():
-                        await asyncio.sleep(min(1 * 2**attempt + uniform(0, 1), 60))
-                        attempt += 1
-
-            self._connection_monitor = asyncio.ensure_future(_monitor())
+            # Reconnects are started by the monitor itself, so keep a running
+            # monitor rather than replacing it; one is started only if none is.
+            if self._connection_monitor is None or self._connection_monitor.done():
+                self._connection_monitor = asyncio.ensure_future(self._monitor())
         return self.connected
+
+    async def _monitor(self) -> None:
+        """Reconnect whenever the connection drops, until disconnected."""
+        attempt = 0
+        while not self._disconnect:
+            while self.connected:
+                await asyncio.sleep(1)
+            try:
+                connected = await self._connect()
+            except Exception:  # pylint: disable=broad-except
+                # an unexpected error must not end reconnecting for good
+                _LOGGER.exception("%s ## unexpected error reconnecting", self._host)
+                connected = False
+            if connected:
+                attempt = 0  # start backoff over for the next outage
+                continue
+            exponential = self._backoff_initial * self._backoff_factor**attempt
+            await asyncio.sleep(min(exponential + uniform(0, 1), self._backoff_max))
+            # stop growing once the delay is capped, so the power can't overflow
+            if exponential < self._backoff_max:
+                attempt += 1
+
+    async def _await_first_frame(self) -> bool:
+        """Read one valid frame before declaring the connection healthy.
+
+        Malformed frames are skipped until the timeout. Returns True on success
+        (frame processed inline; caller continues normal startup). Returns False
+        for a "zombie" TCP handshake — the socket is torn down so the caller can
+        back off and retry.
+        """
+        assert self._reader is not None
+        timeout = (
+            self._first_frame_timeout
+            if self._first_frame_timeout is not None
+            else DEFAULT_READ_TIMEOUT
+        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            try:
+                if (remaining := deadline - loop.time()) <= 0:
+                    raise TimeoutError
+                data = await asyncio.wait_for(
+                    read_one_message(self._reader, remaining), remaining
+                )
+            except SpaMessageError as err:
+                _LOGGER.debug("%s ## %s", self._host, err)
+                continue
+            except (TimeoutError, asyncio.IncompleteReadError, OSError) as err:
+                _LOGGER.error(
+                    "%s ## no frame received within %ss (zombie socket): %s",
+                    self._host,
+                    timeout,
+                    err,
+                )
+                await self._close_writer()
+                return False
+            break
+        _LOGGER.debug("%s -- first frame received", self._host)
+        self._process_message(data)
+        return True
+
+    async def _close_writer(self) -> None:
+        """Close the current connection, if any, and clear the reader and writer."""
+        writer = self._writer
+        self._reader = self._writer = None
+        if writer is None:
+            return
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.debug(
+                "%s -- ignored error closing connection", self._host, exc_info=True
+            )
 
     async def disconnect(self) -> None:
         """Disconnect from the spa."""
         _LOGGER.debug("%s -- disconnect requested", self._host)
         self._disconnect = True
         await cancel_task(self._connection_monitor)
-        if self._writer is not None:
-            self._writer.close()
-            try:
-                await self._writer.wait_closed()
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unknown exception while waiting for disconnect")
+        await self._close_writer()
         await cancel_task(self._listener)
-        self._reader = self._writer = None
         _LOGGER.debug("%s -- disconnected", self._host)
 
     async def _start_listener(self) -> None:
         """Start the listener."""
-        timeout = 15
+        timeout = (
+            self._stale_after if self._stale_after is not None else DEFAULT_READ_TIMEOUT
+        )
+        tear_down_enabled = self._stale_after is not None
         wait_time = timedelta(seconds=timeout)
+        silent_windows = 0
         assert self._reader
         while self.connected:
             try:
                 data = await read_one_message(self._reader, timeout)
             except SpaMessageError as err:
                 _LOGGER.debug("%s ## %s", self._host, err)
+                silent_windows = 0  # bytes arrived, so the link isn't silent
                 continue
             except (TimeoutError, asyncio.IncompleteReadError):
+                # with tear-down enabled, probe every silent window, so a
+                # connection is never torn down without the module being pinged
                 if (
-                    not (sent := self._last_message_sent)
+                    tear_down_enabled
+                    or not (sent := self._last_message_sent)
                     or sent + wait_time < localnow()
                 ):
                     self.emit(EVENT_UPDATE)
                     await self.send_device_present()
+                if tear_down_enabled:
+                    silent_windows += 1
+                    if silent_windows >= self._max_stale_windows:
+                        _LOGGER.warning(
+                            "%s ## %s consecutive silent windows (%ss each) "
+                            "with no response — tearing down zombie socket",
+                            self._host,
+                            silent_windows,
+                            timeout,
+                        )
+                        await self._close_writer()
+                        break
                 continue
             except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
                 _LOGGER.error("%s ## %s", self._host, ex)
                 continue
+            silent_windows = 0
             self._process_message(data)
         self.emit(EVENT_UPDATE)
         _LOGGER.debug("%s -- stopped listening", self._host)

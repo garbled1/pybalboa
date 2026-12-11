@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import time, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 
@@ -20,6 +21,8 @@ from pybalboa.enums import (
     SettingsCode,
     TemperatureUnit,
 )
+from pybalboa.exceptions import SpaMessageError
+from pybalboa.utils import localnow
 
 from .conftest import SpaServer
 
@@ -324,6 +327,143 @@ async def test_client_errors(
 
 
 @pytest.mark.asyncio
+async def test_require_first_frame_rejects_zombie(
+    bfbp20s_silent: SpaServer,
+) -> None:
+    """A TCP handshake that never produces a spa frame is treated as failure."""
+    spa = SpaClient(
+        HOST,
+        bfbp20s_silent.port,
+        require_first_frame=True,
+        first_frame_timeout=1,
+    )
+    try:
+        assert await spa.connect() is False
+        assert spa.connected is False
+    finally:
+        await spa.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_require_first_frame_accepts_normal_spa(bfbp20s: SpaServer) -> None:
+    """A responsive spa still connects successfully with the guard enabled."""
+    async with SpaClient(
+        HOST,
+        bfbp20s.port,
+        require_first_frame=True,
+        first_frame_timeout=5,
+    ) as spa:
+        assert spa.connected
+        assert await spa.async_configuration_loaded()
+        assert spa.model == "BFBP20S"
+
+
+@pytest.mark.asyncio
+async def test_stale_teardown_closes_zombie_socket(
+    bfbp20s_silent_after: SpaServer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Listener tears down the writer after ``max_stale_windows`` of silence."""
+    spa = SpaClient(
+        HOST,
+        bfbp20s_silent_after.port,
+        stale_after=1,
+        max_stale_windows=2,
+    )
+    try:
+        assert await spa.connect()
+        # Server stops responding ~1s after connect; after 2 silent windows
+        # of 1s each, the listener should close the writer. The connection
+        # monitor will reconnect quickly on localhost so we watch the log
+        # for the tear-down warning rather than a transient `connected` flip.
+        with caplog.at_level("WARNING", logger="pybalboa.client"):
+            for _ in range(60):  # ~6s ceiling — enough for 1s + 2×1s + margin
+                await asyncio.sleep(0.1)
+                if any(
+                    "tearing down zombie socket" in r.message for r in caplog.records
+                ):
+                    break
+            else:  # pragma: no cover — only fires if tear-down never happened
+                pytest.fail("stale_after tear-down never fired")
+    finally:
+        await spa.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_default_kwargs_preserve_legacy_behavior(bfbp20s: SpaServer) -> None:
+    """Constructing SpaClient without new kwargs."""
+    spa = SpaClient(HOST, bfbp20s.port)
+    assert spa._stale_after is None
+    assert spa._require_first_frame is False
+    # Backoff defaults reproduce the historical `min(1 * 2**attempt + jitter, 60)`.
+    assert spa._backoff_initial == 1.0
+    assert spa._backoff_factor == 2.0
+    assert spa._backoff_max == 60.0
+
+
+def _live_tasks(name: str) -> list[asyncio.Task]:
+    """Return the running tasks whose coroutine name ends with ``name``."""
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if not task.done() and task.get_coro().__qualname__.endswith(name)  # type: ignore[union-attr]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reconnect_keeps_single_monitor_and_listener(
+    bfbp20s_silent_after: SpaServer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reconnects started by the monitor don't pile up monitors or listeners."""
+    spa = SpaClient(
+        HOST, bfbp20s_silent_after.port, stale_after=0.5, max_stale_windows=2
+    )
+    try:
+        assert await spa.connect()
+        with caplog.at_level("WARNING", logger="pybalboa.client"):
+            for _ in range(70):
+                await asyncio.sleep(0.1)
+                teardowns = sum(
+                    "tearing down zombie socket" in r.message for r in caplog.records
+                )
+                if teardowns >= 1 and spa.connected:
+                    break
+            else:  # pragma: no cover
+                pytest.fail("expected a tear-down followed by a reconnect")
+        assert len(_live_tasks("_monitor")) == 1
+        assert len(_live_tasks("_start_listener")) == 1
+    finally:
+        await spa.disconnect()
+    assert not _live_tasks("_monitor")
+    assert not _live_tasks("_start_listener")
+
+
+@pytest.mark.asyncio
+async def test_monitor_backoff_resets_after_reconnect() -> None:
+    """A successful reconnect starts the backoff over for the next outage."""
+    spa = SpaClient(HOST)
+    results = iter([False, False, True, False])
+    delays: list[float] = []
+
+    async def fake_connect() -> bool:
+        return next(results)
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 3:
+            spa._disconnect = True
+
+    with (
+        patch.object(spa, "_connect", side_effect=fake_connect),
+        patch("pybalboa.client.asyncio.sleep", side_effect=fake_sleep),
+        patch("pybalboa.client.uniform", return_value=0),
+    ):
+        await spa._monitor()
+    assert delays == [1, 2, 1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("flags", "expected"),
     [
@@ -347,3 +487,172 @@ async def test_accessibility_type(flags: int, expected: AccessibilityType) -> No
     spa = SpaClient(HOST)
     spa._parse_status_update(bytes(status))
     assert spa._accessibility_type == expected
+
+
+@pytest.mark.asyncio
+async def test_monitor_backoff_does_not_overflow() -> None:
+    """A long outage keeps retrying at the maximum delay instead of overflowing."""
+    spa = SpaClient(HOST, backoff_max=60)
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 2000:  # past 2.0**1024, which overflows a float
+            spa._disconnect = True
+
+    with (
+        patch.object(spa, "_connect", return_value=False),
+        patch("pybalboa.client.asyncio.sleep", side_effect=fake_sleep),
+        patch("pybalboa.client.uniform", return_value=0),
+    ):
+        await spa._monitor()
+    assert delays[:7] == [1, 2, 4, 8, 16, 32, 60]
+    assert delays[-1] == 60
+
+
+@pytest.mark.asyncio
+async def test_first_frame_timeout_keeps_fractions(bfbp20s_silent: SpaServer) -> None:
+    """A fractional first_frame_timeout is used as given, not truncated to 0."""
+    spa = SpaClient(
+        HOST, bfbp20s_silent.port, require_first_frame=True, first_frame_timeout=0.5
+    )
+    try:
+        with patch(
+            "pybalboa.client.read_one_message", side_effect=TimeoutError
+        ) as read:
+            assert await spa.connect() is False
+        assert read.call_args.args[1] == pytest.approx(0.5, abs=0.05)
+    finally:
+        await spa.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_first_frame_closes_connection(
+    bfbp20s_silent: SpaServer,
+) -> None:
+    """Cancelling connect() during the first-frame check closes the connection."""
+    spa = SpaClient(
+        HOST, bfbp20s_silent.port, require_first_frame=True, first_frame_timeout=5
+    )
+    try:
+        task = asyncio.ensure_future(spa.connect())
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if spa._writer is not None:
+                break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert spa._writer is None
+        assert not spa.connected
+        assert spa._listener is None
+        assert spa._connection_monitor is None
+    finally:
+        await spa.disconnect()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"stale_after": 0},
+        {"max_stale_windows": 1},
+        {"first_frame_timeout": 0},
+        {"backoff_initial": 0},
+        {"backoff_max": 0},
+        {"backoff_factor": 0.5},
+    ],
+)
+def test_invalid_resilience_options(kwargs: dict[str, float]) -> None:
+    """Out-of-range resilience options are rejected."""
+    with pytest.raises(ValueError):
+        SpaClient(HOST, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_first_frame_skips_malformed_frames() -> None:
+    """A malformed first frame is skipped instead of failing the connection."""
+    spa = SpaClient(HOST, require_first_frame=True, first_frame_timeout=1)
+    spa._reader = asyncio.StreamReader()
+    frame = b"frame"
+    with (
+        patch(
+            "pybalboa.client.read_one_message",
+            side_effect=[SpaMessageError("bad"), SpaMessageError("bad"), frame],
+        ),
+        patch.object(spa, "_process_message") as process,
+    ):
+        assert await spa._await_first_frame() is True
+    process.assert_called_once_with(frame)
+
+
+@pytest.mark.asyncio
+async def test_first_frame_fails_after_only_malformed_frames() -> None:
+    """Only malformed frames until the timeout still fails the connection."""
+    spa = SpaClient(HOST, require_first_frame=True, first_frame_timeout=0.2)
+    spa._reader = asyncio.StreamReader()
+
+    async def bad_frame(*_: object) -> bytes:
+        await asyncio.sleep(0.01)
+        raise SpaMessageError("bad")
+
+    with patch("pybalboa.client.read_one_message", side_effect=bad_frame):
+        assert await spa._await_first_frame() is False
+
+
+@pytest.mark.asyncio
+async def test_listener_pings_and_resets_silent_windows() -> None:
+    """Every counted silent window is pinged, and received bytes reset the count."""
+    spa = SpaClient(HOST, stale_after=1, max_stale_windows=2)
+    spa._reader = asyncio.StreamReader()
+    spa._last_message_sent = localnow()  # recent: the ping would normally be skipped
+    reads = [TimeoutError, SpaMessageError("bad"), TimeoutError, TimeoutError]
+    with (
+        patch.object(
+            SpaClient, "connected", new_callable=PropertyMock, return_value=True
+        ),
+        patch("pybalboa.client.read_one_message", side_effect=reads) as read,
+        patch.object(spa, "send_device_present") as ping,
+        patch.object(spa, "_close_writer") as close,
+    ):
+        await spa._start_listener()
+    assert read.call_count == 4  # the malformed frame restarted the count
+    assert ping.call_count == 3
+    close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_first_frame_error_closes_connection(bfbp20s_silent: SpaServer) -> None:
+    """An unexpected error during the first-frame check closes the connection."""
+    spa = SpaClient(HOST, bfbp20s_silent.port, require_first_frame=True)
+    try:
+        with (
+            patch.object(spa, "_await_first_frame", side_effect=RuntimeError),
+            pytest.raises(RuntimeError),
+        ):
+            await spa.connect()
+        assert spa._writer is None
+        assert not spa.connected
+    finally:
+        await spa.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_monitor_survives_connect_error() -> None:
+    """An unexpected error while reconnecting is retried, not fatal to the monitor."""
+    spa = SpaClient(HOST)
+    calls = 0
+
+    async def fake_connect() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("boom")
+        spa._disconnect = True
+        return False
+
+    with (
+        patch.object(spa, "_connect", side_effect=fake_connect),
+        patch("pybalboa.client.asyncio.sleep"),
+    ):
+        await spa._monitor()
+    assert calls == 2
