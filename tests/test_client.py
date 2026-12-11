@@ -634,3 +634,25 @@ async def test_first_frame_error_closes_connection(bfbp20s_silent: SpaServer) ->
         assert not spa.connected
     finally:
         await spa.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_monitor_survives_connect_error() -> None:
+    """An unexpected error while reconnecting is retried, not fatal to the monitor."""
+    spa = SpaClient(HOST)
+    calls = 0
+
+    async def fake_connect() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("boom")
+        spa._disconnect = True
+        return False
+
+    with (
+        patch.object(spa, "_connect", side_effect=fake_connect),
+        patch("pybalboa.client.asyncio.sleep"),
+    ):
+        await spa._monitor()
+    assert calls == 2

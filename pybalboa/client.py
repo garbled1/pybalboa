@@ -90,8 +90,7 @@ class SpaClient(EventMixin):
         require_first_frame:
             If True, ``connect()`` waits for the first spa frame to arrive
             before declaring success. Modules that accept the TCP handshake
-            but never send data are rejected instead of
-            treated as connected.
+            but never send data are rejected instead of treated as connected.
         first_frame_timeout:
             Seconds to wait for the first frame when ``require_first_frame`` is
             True. Defaults to 15.
@@ -522,7 +521,13 @@ class SpaClient(EventMixin):
         while not self._disconnect:
             while self.connected:
                 await asyncio.sleep(1)
-            if await self._connect():
+            try:
+                connected = await self._connect()
+            except Exception:  # pylint: disable=broad-except
+                # an unexpected error must not end reconnecting for good
+                _LOGGER.exception("%s ## unexpected error reconnecting", self._host)
+                connected = False
+            if connected:
                 attempt = 0  # start backoff over for the next outage
                 continue
             exponential = self._backoff_initial * self._backoff_factor**attempt

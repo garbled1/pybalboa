@@ -65,7 +65,7 @@ spa = pybalboa.SpaClient(
     first_frame_timeout=15,  # seconds; falls back to 15 if None
     # 3) Tune the built-in reconnect backoff.
     #    Delay = min(initial * factor**attempt + jitter, max)  seconds.
-    #    Defaults reproduce the historical min(1 * 2**attempt + jitter, 60).
+    #    Defaults: initial=1.0, factor=2.0, max=60.0.
     backoff_initial=1.0,
     backoff_factor=2.0,
     backoff_max=120.0,
