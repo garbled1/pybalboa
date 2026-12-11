@@ -139,6 +139,7 @@ class SpaClient(EventMixin):
         self._writer: asyncio.StreamWriter | None = None
         self._connection_monitor: asyncio.Task | None = None
         self._listener: asyncio.Task | None = None
+        self._configuration_task: asyncio.Task | None = None
 
         self._controls: list[SpaControl] = [
             HeatModeSpaControl(self),
@@ -480,10 +481,11 @@ class SpaClient(EventMixin):
             )
             return False
 
-        # Stop the previous listener and close any connection left behind, so
-        # the old listener can't pick up the new reader and the old writer
-        # isn't leaked.
+        # Stop the previous listener and configuration requests, and close any
+        # connection left behind, so they can't use the new connection and the
+        # old writer isn't leaked.
         await cancel_task(self._listener)
+        await cancel_task(self._configuration_task)
         await self._close_writer()
 
         _LOGGER.debug("%s -- establishing connection", self._host)
@@ -508,7 +510,9 @@ class SpaClient(EventMixin):
                     await self._close_writer()
                     raise
             self._listener = asyncio.ensure_future(self._start_listener())
-            asyncio.ensure_future(self.request_all_configuration(True))
+            self._configuration_task = asyncio.ensure_future(
+                self.request_all_configuration(True)
+            )
             # Reconnects are started by the monitor itself, so keep a running
             # monitor rather than replacing it; one is started only if none is.
             if self._connection_monitor is None or self._connection_monitor.done():
@@ -597,6 +601,7 @@ class SpaClient(EventMixin):
         await cancel_task(self._connection_monitor)
         await self._close_writer()
         await cancel_task(self._listener)
+        await cancel_task(self._configuration_task)
         _LOGGER.debug("%s -- disconnected", self._host)
 
     async def _start_listener(self) -> None:
