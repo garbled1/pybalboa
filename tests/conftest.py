@@ -75,22 +75,44 @@ async def bp6013g1(
         yield server
 
 
+@pytest.fixture()
+async def bfbp20s_silent(
+    spa_server: Callable[..., AsyncGenerator[SpaServer, None]],
+    unused_tcp_port: int,
+) -> AsyncGenerator[SpaServer, None]:
+    """Zombie server: accepts TCP but never sends a byte."""
+    async for server in spa_server(unused_tcp_port, "bfbp20s", silent_from_start=True):
+        yield server
+
+
+@pytest.fixture()
+async def bfbp20s_silent_after(
+    spa_server: Callable[..., AsyncGenerator[SpaServer, None]],
+    unused_tcp_port: int,
+) -> AsyncGenerator[SpaServer, None]:
+    """Server that responds for 1 second, then goes silent without closing."""
+    async for server in spa_server(unused_tcp_port, "bfbp20s", silent_after=1.0):
+        yield server
+
+
 @pytest.fixture(name="spa_server")
-def spa_server_factory() -> Callable[[int, str], AsyncGenerator[SpaServer, None]]:
+def spa_server_factory() -> Callable[..., AsyncGenerator[SpaServer, None]]:
     """
     Provides a factory that creates and starts a SpaServer for a given fixture name and port.
 
     Returns:
-        A factory function accepting (unused_tcp_port, fixture_name) and yielding a started SpaServer instance.
+        A factory function accepting (unused_tcp_port, fixture_name, **kwargs)
+        and yielding a started SpaServer instance. Extra kwargs are forwarded
+        to SpaServer (e.g. ``silent_after=0.5`` or ``drop_after=0.3``).
     """
 
     async def _factory(
-        unused_tcp_port: int, fixture_name: str
+        unused_tcp_port: int, fixture_name: str, **kwargs: Any
     ) -> AsyncGenerator[SpaServer, None]:
         messages = load_spa_from_json(fixture_name)
-        spa = SpaServer(unused_tcp_port, messages)
+        spa = SpaServer(unused_tcp_port, messages, **kwargs)
         task = asyncio.create_task(spa.start_server())
-        await asyncio.sleep(0.01)
+        await asyncio.wait_for(spa.ready.wait(), 5)
 
         try:
             yield spa
@@ -105,11 +127,41 @@ def spa_server_factory() -> Callable[[int, str], AsyncGenerator[SpaServer, None]
 class SpaServer:
     """Test server that simulates a spa device."""
 
-    def __init__(self, port: int, messages: dict[str, str]) -> None:
-        """Initialize the spa server."""
+    def __init__(
+        self,
+        port: int,
+        messages: dict[str, str],
+        *,
+        silent_from_start: bool = False,
+        silent_after: float | None = None,
+        drop_after: float | None = None,
+        drop_mode: str = "close",
+    ) -> None:
+        """Initialize the spa server.
+
+        silent_from_start:
+            Accept the TCP connection but never send a byte. Simulates the
+            BWA 50350 pathology where a zombie handshake is treated as
+            success.
+        silent_after:
+            Behave normally until ``silent_after`` seconds after the
+            connection is accepted, then stop responding to anything.
+            Simulates the 50350's "streams for ~30s then goes silent
+            without closing the socket" pattern.
+        drop_after:
+            Serve normally for ``drop_after`` seconds, then end the connection
+            from the spa side: ``drop_mode="eof"`` half-closes it (the client
+            sees EOF while the transport stays open), ``"close"`` closes it.
+        """
         self.port = port
         self.messages = messages
         self.received_messages: list[bytes] = []
+        self._silent_from_start = silent_from_start
+        self._silent_after = silent_after
+        self._drop_after = drop_after
+        self._drop_mode = drop_mode
+        self.connections = 0
+        self.ready = asyncio.Event()
 
     async def start_server(self) -> None:
         """Start the async TCP server."""
@@ -117,6 +169,7 @@ class SpaServer:
 
         addr = server.sockets[0].getsockname()
         print(f"SERVER: Serving on {addr[0:2]}")
+        self.ready.set()
 
         async with server:
             await server.serve_forever()
@@ -124,7 +177,35 @@ class SpaServer:
     async def handle_message(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        """Handle incoming messages from the client."""
+        """Handle a client connection."""
+        self.connections += 1
+        try:
+            if self._drop_after is None:
+                await self._serve(reader, writer)
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._serve(reader, writer), self._drop_after)
+            if self._drop_mode == "eof":
+                writer.write_eof()
+                await reader.read()  # wait for the client to close its side
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass  # the client went away
+        finally:
+            # always close our end: on Python 3.12, Server.wait_closed() waits
+            # for every connection's transport, so an open one hangs teardown
+            writer.close()
+
+    async def _serve(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Reply to the client like a spa would."""
+        loop = asyncio.get_event_loop()
+        connected_at = loop.time()
+        if self._silent_from_start:
+            # Zombie mode: hold the socket open, never send a byte, until the
+            # client closes its side.
+            await reader.read()
+            return
         timeout = 1
         while True:
             try:
@@ -133,6 +214,13 @@ class SpaServer:
                 message_type = MessageType(data[3])
             except TimeoutError:
                 message_type = MessageType.STATUS_UPDATE
+
+            if (
+                self._silent_after is not None
+                and (loop.time() - connected_at) >= self._silent_after
+            ):
+                # Post-silence: consume input but never reply.
+                continue
 
             message = None
             if message_type == MessageType.STATUS_UPDATE:
@@ -151,3 +239,25 @@ class SpaServer:
                     + MESSAGE_DELIMETER_BYTE
                 )
                 await writer.drain()
+
+
+def live_tasks(name: str) -> list[asyncio.Task]:
+    """Return the running tasks whose coroutine name ends with ``name``."""
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if not task.done() and task.get_coro().__qualname__.endswith(name)  # type: ignore[union-attr]
+    ]
+
+
+@pytest.fixture(params=["eof", "close"])
+async def bfbp20s_dropping(
+    request: pytest.FixtureRequest,
+    spa_server: Callable[..., AsyncGenerator[SpaServer, None]],
+    unused_tcp_port: int,
+) -> AsyncGenerator[SpaServer, None]:
+    """Server that ends every connection after 0.3s, by EOF or by closing it."""
+    async for server in spa_server(
+        unused_tcp_port, "bfbp20s", drop_after=0.3, drop_mode=request.param
+    ):
+        yield server
