@@ -93,6 +93,23 @@ class HeatState(IntEnum):
     HEAT_WAITING = 2
 
 
+class ReminderType(IntEnum):
+    """Reminder shown on the spa panel."""
+
+    NONE = 0x00
+    CLEAN_FILTER = 0x04
+    CHECK_SANITIZER = 0x09
+    CHECK_PH = 0x0A
+
+    UNKNOWN = -1
+
+    @classmethod
+    def _missing_(cls, value: object) -> ReminderType:
+        """Handle unknown values by returning UNKNOWN instead of raising an error."""
+        _LOGGER.debug("Received unknown value %s for %s", value, cls.__name__)
+        return cls.UNKNOWN
+
+
 class SpaState(IntEnum):
     """Spa state."""
 

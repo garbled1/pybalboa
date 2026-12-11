@@ -3,12 +3,15 @@
 import asyncio
 from datetime import time, timedelta
 
+import pytest
+
 from pybalboa.utils import (
     byte_parser,
     calculate_checksum,
     calculate_time,
     cancel_task,
     default,
+    read_one_message,
     to_celsius,
 )
 
@@ -68,3 +71,22 @@ def test_to_celsius() -> None:
     assert to_celsius(32) == 0
     assert to_celsius(104) == 40
     assert to_celsius(80) == 26.5
+
+
+async def test_read_one_message_times_out_on_stalled_body() -> None:
+    """A frame whose body never arrives times out instead of hanging."""
+    reader = asyncio.StreamReader()
+    reader.feed_data(bytes([0x7E, 0x05]))  # header only; the body never comes
+    with pytest.raises(TimeoutError):
+        await read_one_message(reader, 0.1)
+
+
+async def test_read_one_message_reads_complete_frame() -> None:
+    """A complete frame is still read normally."""
+    body = bytes([0x05, 0x0A, 0xBF, 0x04])
+    frame = bytes([0x7E, *body, calculate_checksum(body), 0x7E])
+    reader = asyncio.StreamReader()
+    reader.feed_data(frame)
+    assert await read_one_message(reader, 0.1) == bytes(
+        [*body, calculate_checksum(body)]
+    )

@@ -283,9 +283,14 @@ async def test_requests_are_limited(
 
 
 @pytest.mark.asyncio
-async def test_reconnect_requests_again(mqbp20ux: SpaServer) -> None:
+@pytest.mark.parametrize("require_first_frame", [False, True])
+async def test_reconnect_requests_again(
+    mqbp20ux: SpaServer, require_first_frame: bool
+) -> None:
     """After a reconnect, configuration and palette are asked for again."""
-    async with SpaClient(HOST, mqbp20ux.port) as spa:
+    async with SpaClient(
+        HOST, mqbp20ux.port, require_first_frame=require_first_frame
+    ) as spa:
         await wait_for(
             lambda: spa.chromazone is not None and spa.chromazone.palette is not None
         )
