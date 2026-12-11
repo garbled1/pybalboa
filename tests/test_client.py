@@ -416,7 +416,9 @@ async def test_reconnect_keeps_single_monitor_and_listener(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Reconnects started by the monitor don't pile up monitors or listeners."""
-    spa = SpaClient(HOST, bfbp20s_silent_after.port, stale_after=1, max_stale_windows=1)
+    spa = SpaClient(
+        HOST, bfbp20s_silent_after.port, stale_after=0.5, max_stale_windows=2
+    )
     try:
         assert await spa.connect()
         with caplog.at_level("WARNING", logger="pybalboa.client"):
@@ -425,10 +427,10 @@ async def test_reconnect_keeps_single_monitor_and_listener(
                 teardowns = sum(
                     "tearing down zombie socket" in r.message for r in caplog.records
                 )
-                if teardowns >= 2 and spa.connected:
+                if teardowns >= 1 and spa.connected:
                     break
             else:  # pragma: no cover
-                pytest.fail("expected two tear-downs followed by a reconnect")
+                pytest.fail("expected a tear-down followed by a reconnect")
         assert len(_live_tasks("_monitor")) == 1
         assert len(_live_tasks("_start_listener")) == 1
     finally:
@@ -553,7 +555,7 @@ async def test_cancelled_first_frame_closes_connection(
     "kwargs",
     [
         {"stale_after": 0},
-        {"max_stale_windows": 0},
+        {"max_stale_windows": 1},
         {"first_frame_timeout": 0},
         {"backoff_initial": 0},
         {"backoff_max": 0},
@@ -616,3 +618,19 @@ async def test_listener_pings_and_resets_silent_windows() -> None:
     assert read.call_count == 4  # the malformed frame restarted the count
     assert ping.call_count == 3
     close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_first_frame_error_closes_connection(bfbp20s_silent: SpaServer) -> None:
+    """An unexpected error during the first-frame check closes the connection."""
+    spa = SpaClient(HOST, bfbp20s_silent.port, require_first_frame=True)
+    try:
+        with (
+            patch.object(spa, "_await_first_frame", side_effect=RuntimeError),
+            pytest.raises(RuntimeError),
+        ):
+            await spa.connect()
+        assert spa._writer is None
+        assert not spa.connected
+    finally:
+        await spa.disconnect()

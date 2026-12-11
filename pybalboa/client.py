@@ -85,6 +85,7 @@ class SpaClient(EventMixin):
             this tear-down entirely.
         max_stale_windows:
             Number of consecutive silent windows tolerated before tear-down.
+            At least 2, so the first ping has a full window to be answered.
             Only meaningful when ``stale_after`` is set.
         require_first_frame:
             If True, ``connect()`` waits for the first spa frame to arrive
@@ -102,8 +103,8 @@ class SpaClient(EventMixin):
         """
         if stale_after is not None and stale_after <= 0:
             raise ValueError("stale_after must be greater than 0")
-        if max_stale_windows < 1:
-            raise ValueError("max_stale_windows must be at least 1")
+        if max_stale_windows < 2:
+            raise ValueError("max_stale_windows must be at least 2")
         if first_frame_timeout is not None and first_frame_timeout <= 0:
             raise ValueError("first_frame_timeout must be greater than 0")
         if backoff_initial <= 0 or backoff_max <= 0:
@@ -502,8 +503,9 @@ class SpaClient(EventMixin):
                 try:
                     if not await self._await_first_frame():
                         return False
-                except asyncio.CancelledError:
-                    # don't leave a half-validated connection that looks connected
+                except BaseException:
+                    # cancelled or failed: don't leave a half-validated
+                    # connection that looks connected
                     await self._close_writer()
                     raise
             self._listener = asyncio.ensure_future(self._start_listener())
