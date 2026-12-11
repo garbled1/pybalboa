@@ -12,6 +12,8 @@ from .exceptions import SpaMessageError
 MESSAGE_DELIMETER_BYTE = b"~"
 MESSAGE_DELIMETER = MESSAGE_DELIMETER_BYTE[0]
 
+DEFAULT_READ_TIMEOUT = 15.0
+
 
 def byte_parser(
     value: int,
@@ -82,7 +84,9 @@ def localnow() -> datetime:
     return utcnow().astimezone()
 
 
-async def read_one_message(reader: asyncio.StreamReader, timeout: float = 15) -> bytes:
+async def read_one_message(
+    reader: asyncio.StreamReader, timeout: float = DEFAULT_READ_TIMEOUT
+) -> bytes:
     """Read one message, waiting at most `timeout` seconds for each part of it."""
     data = await asyncio.wait_for(reader.readexactly(2), timeout)
     if data[0] != MESSAGE_DELIMETER or data[1] == 0:

@@ -6,7 +6,7 @@ import asyncio
 import json
 from datetime import time, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 
@@ -21,6 +21,8 @@ from pybalboa.enums import (
     SettingsCode,
     TemperatureUnit,
 )
+from pybalboa.exceptions import SpaMessageError
+from pybalboa.utils import localnow
 
 from .conftest import SpaServer
 
@@ -517,7 +519,7 @@ async def test_first_frame_timeout_keeps_fractions(bfbp20s_silent: SpaServer) ->
             "pybalboa.client.read_one_message", side_effect=TimeoutError
         ) as read:
             assert await spa.connect() is False
-        assert read.call_args.args[1] == 0.5
+        assert read.call_args.args[1] == pytest.approx(0.5, abs=0.05)
     finally:
         await spa.disconnect()
 
@@ -545,3 +547,72 @@ async def test_cancelled_first_frame_closes_connection(
         assert spa._connection_monitor is None
     finally:
         await spa.disconnect()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"stale_after": 0},
+        {"max_stale_windows": 0},
+        {"first_frame_timeout": 0},
+        {"backoff_initial": 0},
+        {"backoff_max": 0},
+        {"backoff_factor": 0.5},
+    ],
+)
+def test_invalid_resilience_options(kwargs: dict[str, float]) -> None:
+    """Out-of-range resilience options are rejected."""
+    with pytest.raises(ValueError):
+        SpaClient(HOST, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_first_frame_skips_malformed_frames() -> None:
+    """A malformed first frame is skipped instead of failing the connection."""
+    spa = SpaClient(HOST, require_first_frame=True, first_frame_timeout=1)
+    spa._reader = asyncio.StreamReader()
+    frame = b"frame"
+    with (
+        patch(
+            "pybalboa.client.read_one_message",
+            side_effect=[SpaMessageError("bad"), SpaMessageError("bad"), frame],
+        ),
+        patch.object(spa, "_process_message") as process,
+    ):
+        assert await spa._await_first_frame() is True
+    process.assert_called_once_with(frame)
+
+
+@pytest.mark.asyncio
+async def test_first_frame_fails_after_only_malformed_frames() -> None:
+    """Only malformed frames until the timeout still fails the connection."""
+    spa = SpaClient(HOST, require_first_frame=True, first_frame_timeout=0.2)
+    spa._reader = asyncio.StreamReader()
+
+    async def bad_frame(*_: object) -> bytes:
+        await asyncio.sleep(0.01)
+        raise SpaMessageError("bad")
+
+    with patch("pybalboa.client.read_one_message", side_effect=bad_frame):
+        assert await spa._await_first_frame() is False
+
+
+@pytest.mark.asyncio
+async def test_listener_pings_and_resets_silent_windows() -> None:
+    """Every counted silent window is pinged, and received bytes reset the count."""
+    spa = SpaClient(HOST, stale_after=1, max_stale_windows=2)
+    spa._reader = asyncio.StreamReader()
+    spa._last_message_sent = localnow()  # recent: the ping would normally be skipped
+    reads = [TimeoutError, SpaMessageError("bad"), TimeoutError, TimeoutError]
+    with (
+        patch.object(
+            SpaClient, "connected", new_callable=PropertyMock, return_value=True
+        ),
+        patch("pybalboa.client.read_one_message", side_effect=reads) as read,
+        patch.object(spa, "send_device_present") as ping,
+        patch.object(spa, "_close_writer") as close,
+    ):
+        await spa._start_listener()
+    assert read.call_count == 4  # the malformed frame restarted the count
+    assert ping.call_count == 3
+    close.assert_awaited_once()

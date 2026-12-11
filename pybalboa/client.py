@@ -29,6 +29,7 @@ from .exceptions import (
     SpaMessageError,
 )
 from .utils import (
+    DEFAULT_READ_TIMEOUT,
     byte_parser,
     calculate_checksum,
     calculate_time,
@@ -44,7 +45,6 @@ _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 DEFAULT_PORT = 4257
-DEFAULT_READ_TIMEOUT = 15
 MESSAGE_DELIMETER_BYTE = b"~"
 MESSAGE_DELIMETER = MESSAGE_DELIMETER_BYTE[0]
 MESSAGE_SEND = [0x0A, 0xBF]
@@ -97,7 +97,19 @@ class SpaClient(EventMixin):
         backoff_initial, backoff_factor, backoff_max:
             Reconnect backoff parameters used by the internal monitor after
             a failed reconnect attempt.
+
+        Raises ``ValueError`` if a resilience option is out of range.
         """
+        if stale_after is not None and stale_after <= 0:
+            raise ValueError("stale_after must be greater than 0")
+        if max_stale_windows < 1:
+            raise ValueError("max_stale_windows must be at least 1")
+        if first_frame_timeout is not None and first_frame_timeout <= 0:
+            raise ValueError("first_frame_timeout must be greater than 0")
+        if backoff_initial <= 0 or backoff_max <= 0:
+            raise ValueError("backoff_initial and backoff_max must be greater than 0")
+        if backoff_factor < 1:
+            raise ValueError("backoff_factor must be at least 1")
         super().__init__()
         self._host = host
         self._port = port
@@ -514,15 +526,16 @@ class SpaClient(EventMixin):
             exponential = self._backoff_initial * self._backoff_factor**attempt
             await asyncio.sleep(min(exponential + uniform(0, 1), self._backoff_max))
             # stop growing once the delay is capped, so the power can't overflow
-            if 0 < exponential < self._backoff_max:
+            if exponential < self._backoff_max:
                 attempt += 1
 
     async def _await_first_frame(self) -> bool:
-        """Read one frame before declaring the connection healthy.
+        """Read one valid frame before declaring the connection healthy.
 
-        Returns True on success (frame processed inline; caller continues normal
-        startup). Returns False for a "zombie" TCP handshake — the socket is
-        torn down so the caller can back off and retry.
+        Malformed frames are skipped until the timeout. Returns True on success
+        (frame processed inline; caller continues normal startup). Returns False
+        for a "zombie" TCP handshake — the socket is torn down so the caller can
+        back off and retry.
         """
         assert self._reader is not None
         timeout = (
@@ -530,22 +543,28 @@ class SpaClient(EventMixin):
             if self._first_frame_timeout is not None
             else DEFAULT_READ_TIMEOUT
         )
-        try:
-            data = await read_one_message(self._reader, timeout)
-        except (
-            TimeoutError,
-            asyncio.IncompleteReadError,
-            SpaMessageError,
-            OSError,
-        ) as err:
-            _LOGGER.error(
-                "%s ## no frame received within %ss (zombie socket): %s",
-                self._host,
-                timeout,
-                err,
-            )
-            await self._close_writer()
-            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            try:
+                if (remaining := deadline - loop.time()) <= 0:
+                    raise TimeoutError
+                data = await asyncio.wait_for(
+                    read_one_message(self._reader, remaining), remaining
+                )
+            except SpaMessageError as err:
+                _LOGGER.debug("%s ## %s", self._host, err)
+                continue
+            except (TimeoutError, asyncio.IncompleteReadError, OSError) as err:
+                _LOGGER.error(
+                    "%s ## no frame received within %ss (zombie socket): %s",
+                    self._host,
+                    timeout,
+                    err,
+                )
+                await self._close_writer()
+                return False
+            break
         _LOGGER.debug("%s -- first frame received", self._host)
         self._process_message(data)
         return True
@@ -587,10 +606,14 @@ class SpaClient(EventMixin):
                 data = await read_one_message(self._reader, timeout)
             except SpaMessageError as err:
                 _LOGGER.debug("%s ## %s", self._host, err)
+                silent_windows = 0  # bytes arrived, so the link isn't silent
                 continue
             except (TimeoutError, asyncio.IncompleteReadError):
+                # with tear-down enabled, probe every silent window, so a
+                # connection is never torn down without the module being pinged
                 if (
-                    not (sent := self._last_message_sent)
+                    tear_down_enabled
+                    or not (sent := self._last_message_sent)
                     or sent + wait_time < localnow()
                 ):
                     self.emit(EVENT_UPDATE)
