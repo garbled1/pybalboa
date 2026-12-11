@@ -56,6 +56,12 @@ are known::
 0x34 - palette, sent in reply to a 0x31 ``0e 00 01`` request, 25 bytes:
 ``00`` then 8 x RGB (palette colours 1-8).
 
+The client asks for both on every connection, so changes made while it was
+disconnected are picked up; until the replies arrive the last values are kept.
+The spa sends the palette again when a colour is saved on the panel. Whether it
+sends the configuration again when a zone is renamed is not known, so a new
+name may only show after the next reconnect.
+
 0x31 messages are commands (the panel's, echoed by the controller); they are
 not used here yet.
 

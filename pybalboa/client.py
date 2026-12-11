@@ -49,9 +49,10 @@ MESSAGE_DELIMETER_BYTE = b"~"
 MESSAGE_DELIMETER = MESSAGE_DELIMETER_BYTE[0]
 MESSAGE_SEND = [0x0A, 0xBF]
 
-# Chromazone configuration/palette requests: first on the first 0x32 status, then
-# again for any missing part every CHROMAZONE_REQUEST_INTERVAL status messages
-# (about one a second), at most CHROMAZONE_REQUEST_ATTEMPTS times per connection
+# Chromazone configuration/palette requests: on every connection, first on the
+# first 0x32 status, then again for any part not received on this connection
+# every CHROMAZONE_REQUEST_INTERVAL status messages (about one a second), at most
+# CHROMAZONE_REQUEST_ATTEMPTS times per connection
 CHROMAZONE_REQUEST_INTERVAL = 5
 CHROMAZONE_REQUEST_ATTEMPTS = 3
 
@@ -134,6 +135,7 @@ class SpaClient(EventMixin):
         self._chromazone: Chromazone | None = None
         self._chromazone_status_count = 0
         self._chromazone_request_attempts = 0
+        self._chromazone_received: set[MessageType] = set()
         self._filter_cycle_1_running: bool = False
         self._filter_cycle_2_running: bool = False
         self._heat_state: HeatState = HeatState.OFF
@@ -455,6 +457,7 @@ class SpaClient(EventMixin):
             asyncio.ensure_future(self.request_all_configuration(True))
             self._chromazone_status_count = 0
             self._chromazone_request_attempts = 0
+            self._chromazone_received = set()  # ask again: may have changed
             await cancel_task(self._connection_monitor)
 
             async def _monitor() -> None:
@@ -547,8 +550,12 @@ class SpaClient(EventMixin):
             self._request_missing_chromazone_parts(chromazone)
         elif message_type == MessageType.CHROMAZONE_CONFIGURATION:
             changed = chromazone.update_configuration(data)
+            if chromazone.raw_configuration == data:  # accepted, new or unchanged
+                self._chromazone_received.add(message_type)
         else:
             changed = chromazone.update_palette(data)
+            if chromazone.raw_palette == data:
+                self._chromazone_received.add(message_type)
         if changed:
             self.emit(EVENT_UPDATE)
 
@@ -556,13 +563,16 @@ class SpaClient(EventMixin):
         """Ask for a missing configuration or palette, paced by status messages.
 
         Only spas that send Chromazone status are asked. The first request goes
-        out on the first status; a lost reply is asked for again a few status
-        messages later, a limited number of times (some spas never reply).
+        out on the first status of each connection, so changes made while
+        disconnected are picked up; a lost reply is asked for again a few status
+        messages later, a limited number of times (some spas never reply). Until
+        a reply arrives, the values from the last connection are kept.
         """
         count = self._chromazone_status_count
         self._chromazone_status_count += 1
-        configuration = chromazone.raw_configuration is None
-        palette = chromazone.raw_palette is None
+        received = self._chromazone_received
+        configuration = MessageType.CHROMAZONE_CONFIGURATION not in received
+        palette = MessageType.CHROMAZONE_PALETTE not in received
         if (
             (configuration or palette)
             and count % CHROMAZONE_REQUEST_INTERVAL == 0

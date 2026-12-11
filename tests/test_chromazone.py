@@ -14,6 +14,7 @@ from pybalboa import Chromazone, ChromazoneZone, SpaClient, client
 from pybalboa.chromazone import CHROMAZONE_ZONE_NAMES
 from pybalboa.client import EVENT_UPDATE
 from pybalboa.enums import ChromazoneEffect, MessageType
+from pybalboa.utils import calculate_checksum
 
 from .conftest import SpaServer
 
@@ -279,6 +280,45 @@ async def test_requests_are_limited(
         await asyncio.sleep(1.5)  # at least one more status message
         assert chromazone_requests(mqbp20ux_status_pro, 0) == 2
         assert chromazone_requests(mqbp20ux_status_pro, 1) == 2
+
+
+@pytest.mark.asyncio
+async def test_reconnect_requests_again(mqbp20ux: SpaServer) -> None:
+    """After a reconnect, configuration and palette are asked for again."""
+    async with SpaClient(HOST, mqbp20ux.port) as spa:
+        await wait_for(
+            lambda: spa.chromazone is not None and spa.chromazone.palette is not None
+        )
+        assert chromazone_requests(mqbp20ux, 0) == 1
+        assert chromazone_requests(mqbp20ux, 1) == 1
+        chromazone = spa.chromazone
+        assert chromazone is not None
+        old_palette = chromazone.palette
+        assert old_palette is not None
+
+        await spa.disconnect()
+        # palette colour 1 changed to red on the panel while disconnected
+        message = bytearray.fromhex(mqbp20ux.messages["chromazone_palette"])
+        message[5:8] = b"\xff\x00\x00"
+        message[-1] = calculate_checksum(message[:-1])
+        mqbp20ux.messages["chromazone_palette"] = message.hex()
+        await spa.connect()
+
+        await wait_for(
+            lambda: (
+                chromazone.palette is not None and chromazone.palette[0] == (0xFF, 0, 0)
+            )
+        )
+        assert spa.chromazone is chromazone
+        new_palette = chromazone.palette
+        assert new_palette is not None and new_palette[1:] == old_palette[1:]
+        assert chromazone_requests(mqbp20ux, 0) == 2
+        assert chromazone_requests(mqbp20ux, 1) == 2
+        assert [zone.name for zone in chromazone.zones.values()] == [
+            "Interior",
+            "Exterior",
+            "Cabinet",
+        ]
 
 
 def test_capability_wins_over_indicator() -> None:
