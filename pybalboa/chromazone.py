@@ -26,7 +26,13 @@ showing a colour (green = spa OK); it is not a light. A zone whose capability
 A zone counts as a light once the 18-byte configuration says it is in use, or
 once it has been seen lit. Without that configuration (the 14-byte layout, or a
 spa that never replies) a zone that is off at connect is not in ``lights`` yet;
-it is added when it is first turned on, with an update event.
+it is added when it is first turned on, with an update event. In that case a
+light that is off at connect but still reports a brightness and RGB (e.g. zone
+B off, brightness 22, ``ffffff``) is classed as an indicator until it is first
+turned on; it then becomes a light, with an update event.
+
+A zone supports colour once it has been seen lit showing a colour (RGB not all
+equal). Until then the capability byte (see 0x33) is used, if there is one.
 
 While an effect runs, the RGB changes about once a second. The zone is updated
 but no change is reported for that alone, so ``rgb`` during an effect is a
@@ -303,10 +309,10 @@ class Chromazone:
             zone_id in self._indicators and zone_id not in self._seen_lit and not in_use
         )
         is_light = not is_indicator and (zone_id in self._seen_lit or in_use)
-        if capability:
-            supports_color: bool | None = bool(capability & CAPABILITY_COLOR)
-        elif zone_id in self._seen_color:
-            supports_color = True
+        if zone_id in self._seen_color:
+            supports_color: bool | None = True
+        elif capability:
+            supports_color = bool(capability & CAPABILITY_COLOR)
         else:
             supports_color = None
         return ChromazoneZone(

@@ -621,11 +621,6 @@ class SpaClient(EventMixin):
             _add_controls(ControlType.AUX, auxs)
             _add_controls(ControlType.MISTER, misters)
 
-            _LOGGER.debug(
-                "%s -- device configuration byte 4 bit 7 (possible Chromazone flag): %d",
-                self._host,
-                data[4] >> 7,
-            )
             self._device_configuration_loaded = True
             self._check_configuration_loaded()
 

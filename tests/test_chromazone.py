@@ -112,7 +112,6 @@ async def test_mqbp20ux(mqbp20ux: SpaServer, caplog: pytest.LogCaptureFixture) -
         assert updates
 
     assert "Chromazone lighting detected" in caplog.text
-    assert "possible Chromazone flag" in caplog.text
     assert "Chromazone configuration (18 bytes): 0e 00 83 81" in caplog.text
     assert "zone A (Interior): palette colour 7 (#ff6400)" in caplog.text
     assert "zone C (Cabinet): status indicator #00ff00 [not a light]" in caplog.text
@@ -315,6 +314,19 @@ def test_colour_from_rgb() -> None:
     chromazone.update_status(bytes.fromhex("01010064ff0000090064ffffff000000000000"))
     assert chromazone.zones["A"].supports_color is True
     assert chromazone.zones["B"].supports_color is None
+
+
+def test_seen_colour_wins_over_capability() -> None:
+    """A zone seen showing a colour supports colour, whatever its capability says."""
+    chromazone = Chromazone()
+    # zone A capability 0x81 (in use, white only)
+    chromazone.update_configuration(
+        bytes.fromhex("0e0081000000000000000501060604131407")
+    )
+    chromazone.update_status(bytes.fromhex("01090064ffffff000000000000000000000000"))
+    assert chromazone.zones["A"].supports_color is False
+    chromazone.update_status(bytes.fromhex("01090064ff0000000000000000000000000000"))
+    assert chromazone.zones["A"].supports_color is True
 
 
 def test_short_configuration_is_ignored() -> None:
