@@ -745,3 +745,20 @@ def test_reminder_requires_reminder_mode(
     spa = SpaClient(HOST)
     spa._parse_status_update(bytes(status))
     assert spa.reminder == reminder
+
+
+def test_emit_skips_listener_unsubscribed_during_emit() -> None:
+    """A listener unsubscribed by an earlier one is not called in the same emit."""
+    events = EventMixin()
+    calls: list[str] = []
+
+    def first() -> None:
+        calls.append("first")
+        unsubscribe_second()
+
+    events.on("update", first)
+    unsubscribe_second = events.on("update", lambda: calls.append("second"))
+
+    events.emit("update")
+
+    assert calls == ["first"]

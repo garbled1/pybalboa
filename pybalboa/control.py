@@ -91,8 +91,12 @@ class EventMixin:
 
     def emit(self, event_name: str, *args: Any, **kwargs: dict[str, Any]) -> None:
         """Run all callbacks for an event."""
-        # Iterate over a copy so a listener can unsubscribe while being called.
-        for listener in list(self._listeners.get(event_name, [])):
+        listeners = self._listeners.get(event_name, [])
+        # Iterate over a copy so a listener can unsubscribe while being called,
+        # but skip any listener that an earlier one unsubscribed.
+        for listener in list(listeners):
+            if listener not in listeners:
+                continue
             try:
                 listener(*args, **kwargs)
             except Exception:  # pylint: disable=broad-except
