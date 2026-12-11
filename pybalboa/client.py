@@ -139,6 +139,7 @@ class SpaClient(EventMixin):
         self._writer: asyncio.StreamWriter | None = None
         self._connection_monitor: asyncio.Task | None = None
         self._listener: asyncio.Task | None = None
+        self._configuration_task: asyncio.Task | None = None
 
         self._controls: list[SpaControl] = [
             HeatModeSpaControl(self),
@@ -480,10 +481,11 @@ class SpaClient(EventMixin):
             )
             return False
 
-        # Stop the previous listener and close any connection left behind, so
-        # the old listener can't pick up the new reader and the old writer
-        # isn't leaked.
+        # Stop the previous listener and configuration requests, and close any
+        # connection left behind, so they can't use the new connection and the
+        # old writer isn't leaked.
         await cancel_task(self._listener)
+        await cancel_task(self._configuration_task)
         await self._close_writer()
 
         _LOGGER.debug("%s -- establishing connection", self._host)
@@ -508,7 +510,9 @@ class SpaClient(EventMixin):
                     await self._close_writer()
                     raise
             self._listener = asyncio.ensure_future(self._start_listener())
-            asyncio.ensure_future(self.request_all_configuration(True))
+            self._configuration_task = asyncio.ensure_future(
+                self.request_all_configuration(True)
+            )
             # Reconnects are started by the monitor itself, so keep a running
             # monitor rather than replacing it; one is started only if none is.
             if self._connection_monitor is None or self._connection_monitor.done():
@@ -597,6 +601,7 @@ class SpaClient(EventMixin):
         await cancel_task(self._connection_monitor)
         await self._close_writer()
         await cancel_task(self._listener)
+        await cancel_task(self._configuration_task)
         _LOGGER.debug("%s -- disconnected", self._host)
 
     async def _start_listener(self) -> None:
@@ -607,42 +612,66 @@ class SpaClient(EventMixin):
         tear_down_enabled = self._stale_after is not None
         wait_time = timedelta(seconds=timeout)
         silent_windows = 0
-        assert self._reader
-        while self.connected:
-            try:
-                data = await read_one_message(self._reader, timeout)
-            except SpaMessageError as err:
-                _LOGGER.debug("%s ## %s", self._host, err)
-                silent_windows = 0  # bytes arrived, so the link isn't silent
-                continue
-            except (TimeoutError, asyncio.IncompleteReadError):
-                # with tear-down enabled, probe every silent window, so a
-                # connection is never torn down without the module being pinged
-                if (
-                    tear_down_enabled
-                    or not (sent := self._last_message_sent)
-                    or sent + wait_time < localnow()
-                ):
-                    self.emit(EVENT_UPDATE)
-                    await self.send_device_present()
-                if tear_down_enabled:
-                    silent_windows += 1
-                    if silent_windows >= self._max_stale_windows:
-                        _LOGGER.warning(
-                            "%s ## %s consecutive silent windows (%ss each) "
-                            "with no response — tearing down zombie socket",
-                            self._host,
-                            silent_windows,
-                            timeout,
-                        )
-                        await self._close_writer()
-                        break
-                continue
-            except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
-                _LOGGER.error("%s ## %s", self._host, ex)
-                continue
-            silent_windows = 0
-            self._process_message(data)
+        # Use this connection's reader and writer throughout, so a listener
+        # that outlives its connection can't touch a newer one.
+        reader, writer = self._reader, self._writer
+        assert reader and writer
+        try:
+            while self._writer is writer and self.connected:
+                try:
+                    data = await read_one_message(reader, timeout)
+                except SpaMessageError as err:
+                    _LOGGER.debug("%s ## %s", self._host, err)
+                    silent_windows = 0  # bytes arrived, so the link isn't silent
+                    continue
+                except asyncio.IncompleteReadError:
+                    # The spa closed the connection (EOF). Every further read
+                    # would fail at once without yielding, spinning the event
+                    # loop, so stop and let the monitor reconnect.
+                    _LOGGER.debug("%s -- connection closed by spa", self._host)
+                    break
+                except TimeoutError:
+                    # with tear-down enabled, probe every silent window, so a
+                    # connection is never torn down without the module being pinged
+                    if (
+                        tear_down_enabled
+                        or not (sent := self._last_message_sent)
+                        or sent + wait_time < localnow()
+                    ):
+                        self.emit(EVENT_UPDATE)
+                        await self.send_device_present()
+                    if tear_down_enabled:
+                        silent_windows += 1
+                        if silent_windows >= self._max_stale_windows:
+                            _LOGGER.warning(
+                                "%s ## %s consecutive silent windows (%ss each) "
+                                "with no response — tearing down zombie socket",
+                                self._host,
+                                silent_windows,
+                                timeout,
+                            )
+                            break
+                    continue
+                except OSError as ex:
+                    # e.g. ConnectionResetError: the connection is unusable
+                    _LOGGER.error("%s ## connection lost: %s", self._host, ex)
+                    break
+                except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
+                    _LOGGER.error("%s ## %s", self._host, ex)
+                    continue
+                silent_windows = 0
+                try:
+                    self._process_message(data)
+                except Exception:  # pylint: disable=broad-except
+                    # one unparsable frame shouldn't end the listener
+                    _LOGGER.exception(
+                        "%s ## error processing message: %s", self._host, data.hex()
+                    )
+        finally:
+            # close this listener's connection (if it's still the current one),
+            # so `connected` turns False and the monitor reconnects
+            if self._writer is writer:
+                await self._close_writer()
         self.emit(EVENT_UPDATE)
         _LOGGER.debug("%s -- stopped listening", self._host)
 

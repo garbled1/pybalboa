@@ -6,7 +6,7 @@ import asyncio
 import json
 from datetime import time, timedelta
 from pathlib import Path
-from unittest.mock import PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -24,7 +24,7 @@ from pybalboa.enums import (
 from pybalboa.exceptions import SpaMessageError
 from pybalboa.utils import localnow
 
-from .conftest import SpaServer
+from .conftest import SpaServer, live_tasks
 
 HOST = "localhost"
 
@@ -401,15 +401,6 @@ async def test_default_kwargs_preserve_legacy_behavior(bfbp20s: SpaServer) -> No
     assert spa._backoff_max == 60.0
 
 
-def _live_tasks(name: str) -> list[asyncio.Task]:
-    """Return the running tasks whose coroutine name ends with ``name``."""
-    return [
-        task
-        for task in asyncio.all_tasks()
-        if not task.done() and task.get_coro().__qualname__.endswith(name)  # type: ignore[union-attr]
-    ]
-
-
 @pytest.mark.asyncio
 async def test_reconnect_keeps_single_monitor_and_listener(
     bfbp20s_silent_after: SpaServer,
@@ -431,12 +422,12 @@ async def test_reconnect_keeps_single_monitor_and_listener(
                     break
             else:  # pragma: no cover
                 pytest.fail("expected a tear-down followed by a reconnect")
-        assert len(_live_tasks("_monitor")) == 1
-        assert len(_live_tasks("_start_listener")) == 1
+        assert len(live_tasks("_monitor")) == 1
+        assert len(live_tasks("_start_listener")) == 1
     finally:
         await spa.disconnect()
-    assert not _live_tasks("_monitor")
-    assert not _live_tasks("_start_listener")
+    assert not live_tasks("_monitor")
+    assert not live_tasks("_start_listener")
 
 
 @pytest.mark.asyncio
@@ -604,6 +595,7 @@ async def test_listener_pings_and_resets_silent_windows() -> None:
     """Every counted silent window is pinged, and received bytes reset the count."""
     spa = SpaClient(HOST, stale_after=1, max_stale_windows=2)
     spa._reader = asyncio.StreamReader()
+    spa._writer = MagicMock()
     spa._last_message_sent = localnow()  # recent: the ping would normally be skipped
     reads = [TimeoutError, SpaMessageError("bad"), TimeoutError, TimeoutError]
     with (
