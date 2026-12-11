@@ -82,8 +82,8 @@ def localnow() -> datetime:
     return utcnow().astimezone()
 
 
-async def read_one_message(reader: asyncio.StreamReader, timeout: int = 15) -> bytes:
-    """Read one message."""
+async def read_one_message(reader: asyncio.StreamReader, timeout: float = 15) -> bytes:
+    """Read one message, waiting at most `timeout` seconds for each part of it."""
     data = await asyncio.wait_for(reader.readexactly(2), timeout)
     if data[0] != MESSAGE_DELIMETER or data[1] == 0:
         # something went wrong reading a message, so
@@ -92,7 +92,8 @@ async def read_one_message(reader: asyncio.StreamReader, timeout: int = 15) -> b
             reader.readuntil(MESSAGE_DELIMETER_BYTE), timeout
         )
         raise SpaMessageError(f"Invalid message: {data.hex()}")
-    data = data[1:] + (await reader.readexactly(data[1]))[:-1]
+    body = await asyncio.wait_for(reader.readexactly(data[1]), timeout)
+    data = data[1:] + body[:-1]
     if data[0] != len(data):
         raise SpaMessageError(f"Incomplete message: {data.hex()}")
     if calculate_checksum(data[:-1]) != data[-1]:

@@ -486,8 +486,14 @@ class SpaClient(EventMixin):
             _LOGGER.error("%s ## error connecting: %s", self._host, ex)
         else:
             _LOGGER.debug("%s -- connected", self._host)
-            if self._require_first_frame and not await self._await_first_frame():
-                return False
+            if self._require_first_frame:
+                try:
+                    if not await self._await_first_frame():
+                        return False
+                except asyncio.CancelledError:
+                    # don't leave a half-validated connection that looks connected
+                    await self._close_writer()
+                    raise
             self._listener = asyncio.ensure_future(self._start_listener())
             asyncio.ensure_future(self.request_all_configuration(True))
             # Reconnects are started by the monitor itself, so keep a running
@@ -505,14 +511,11 @@ class SpaClient(EventMixin):
             if await self._connect():
                 attempt = 0  # start backoff over for the next outage
                 continue
-            await asyncio.sleep(
-                min(
-                    self._backoff_initial * (self._backoff_factor**attempt)
-                    + uniform(0, 1),
-                    self._backoff_max,
-                )
-            )
-            attempt += 1
+            exponential = self._backoff_initial * self._backoff_factor**attempt
+            await asyncio.sleep(min(exponential + uniform(0, 1), self._backoff_max))
+            # stop growing once the delay is capped, so the power can't overflow
+            if 0 < exponential < self._backoff_max:
+                attempt += 1
 
     async def _await_first_frame(self) -> bool:
         """Read one frame before declaring the connection healthy.
@@ -523,8 +526,8 @@ class SpaClient(EventMixin):
         """
         assert self._reader is not None
         timeout = (
-            int(self._first_frame_timeout)
-            if self._first_frame_timeout
+            self._first_frame_timeout
+            if self._first_frame_timeout is not None
             else DEFAULT_READ_TIMEOUT
         )
         try:
@@ -573,9 +576,7 @@ class SpaClient(EventMixin):
     async def _start_listener(self) -> None:
         """Start the listener."""
         timeout = (
-            int(self._stale_after)
-            if self._stale_after is not None
-            else DEFAULT_READ_TIMEOUT
+            self._stale_after if self._stale_after is not None else DEFAULT_READ_TIMEOUT
         )
         tear_down_enabled = self._stale_after is not None
         wait_time = timedelta(seconds=timeout)

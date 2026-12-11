@@ -58,7 +58,9 @@ spa = pybalboa.SpaClient(
     stale_after=30,
     max_stale_windows=3,  # → tear down after ~90s of silence
     # 2) Reject connections that never produce a spa frame.
-    #    A "zombie" TCP handshake raises instead of being treated as success.
+    #    A "zombie" TCP handshake fails instead of being treated as success:
+    #    `await spa.connect()` returns False, while `async with SpaClient(...)`
+    #    raises SpaConnectionError. Handle whichever one you use.
     require_first_frame=True,
     first_frame_timeout=15,  # seconds; falls back to 15 if None
     # 3) Tune the built-in reconnect backoff.

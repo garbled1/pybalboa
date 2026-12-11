@@ -175,6 +175,9 @@ class SpaServer:
             # the coroutine terminates cleanly.
             with contextlib.suppress(Exception):
                 await reader.read()
+            # close our end too: on Python 3.12, Server.wait_closed() waits for
+            # every connection's transport, so an open one hangs teardown
+            writer.close()
             return
         timeout = 1
         while True:

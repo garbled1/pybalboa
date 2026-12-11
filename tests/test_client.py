@@ -483,3 +483,65 @@ async def test_accessibility_type(flags: int, expected: AccessibilityType) -> No
     spa = SpaClient(HOST)
     spa._parse_status_update(bytes(status))
     assert spa._accessibility_type == expected
+
+
+@pytest.mark.asyncio
+async def test_monitor_backoff_does_not_overflow() -> None:
+    """A long outage keeps retrying at the maximum delay instead of overflowing."""
+    spa = SpaClient(HOST, backoff_max=60)
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 2000:  # past 2.0**1024, which overflows a float
+            spa._disconnect = True
+
+    with (
+        patch.object(spa, "_connect", return_value=False),
+        patch("pybalboa.client.asyncio.sleep", side_effect=fake_sleep),
+        patch("pybalboa.client.uniform", return_value=0),
+    ):
+        await spa._monitor()
+    assert delays[:7] == [1, 2, 4, 8, 16, 32, 60]
+    assert delays[-1] == 60
+
+
+@pytest.mark.asyncio
+async def test_first_frame_timeout_keeps_fractions(bfbp20s_silent: SpaServer) -> None:
+    """A fractional first_frame_timeout is used as given, not truncated to 0."""
+    spa = SpaClient(
+        HOST, bfbp20s_silent.port, require_first_frame=True, first_frame_timeout=0.5
+    )
+    try:
+        with patch(
+            "pybalboa.client.read_one_message", side_effect=TimeoutError
+        ) as read:
+            assert await spa.connect() is False
+        assert read.call_args.args[1] == 0.5
+    finally:
+        await spa.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_first_frame_closes_connection(
+    bfbp20s_silent: SpaServer,
+) -> None:
+    """Cancelling connect() during the first-frame check closes the connection."""
+    spa = SpaClient(
+        HOST, bfbp20s_silent.port, require_first_frame=True, first_frame_timeout=5
+    )
+    try:
+        task = asyncio.ensure_future(spa.connect())
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if spa._writer is not None:
+                break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert spa._writer is None
+        assert not spa.connected
+        assert spa._listener is None
+        assert spa._connection_monitor is None
+    finally:
+        await spa.disconnect()
