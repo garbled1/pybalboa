@@ -394,3 +394,63 @@ async def test_default_kwargs_preserve_legacy_behavior(bfbp20s: SpaServer) -> No
     assert spa._backoff_initial == 1.0
     assert spa._backoff_factor == 2.0
     assert spa._backoff_max == 60.0
+
+
+def _live_tasks(name: str) -> list[asyncio.Task]:
+    """Return the running tasks whose coroutine name ends with ``name``."""
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if not task.done() and task.get_coro().__qualname__.endswith(name)  # type: ignore[union-attr]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reconnect_keeps_single_monitor_and_listener(
+    bfbp20s_silent_after: SpaServer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reconnects started by the monitor don't pile up monitors or listeners."""
+    spa = SpaClient(HOST, bfbp20s_silent_after.port, stale_after=1, max_stale_windows=1)
+    try:
+        assert await spa.connect()
+        with caplog.at_level("WARNING", logger="pybalboa.client"):
+            for _ in range(70):
+                await asyncio.sleep(0.1)
+                teardowns = sum(
+                    "tearing down zombie socket" in r.message for r in caplog.records
+                )
+                if teardowns >= 2 and spa.connected:
+                    break
+            else:  # pragma: no cover
+                pytest.fail("expected two tear-downs followed by a reconnect")
+        assert len(_live_tasks("_monitor")) == 1
+        assert len(_live_tasks("_start_listener")) == 1
+    finally:
+        await spa.disconnect()
+    assert not _live_tasks("_monitor")
+    assert not _live_tasks("_start_listener")
+
+
+@pytest.mark.asyncio
+async def test_monitor_backoff_resets_after_reconnect() -> None:
+    """A successful reconnect starts the backoff over for the next outage."""
+    spa = SpaClient(HOST)
+    results = iter([False, False, True, False])
+    delays: list[float] = []
+
+    async def fake_connect() -> bool:
+        return next(results)
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 3:
+            spa._disconnect = True
+
+    with (
+        patch.object(spa, "_connect", side_effect=fake_connect),
+        patch("pybalboa.client.asyncio.sleep", side_effect=fake_sleep),
+        patch("pybalboa.client.uniform", return_value=0),
+    ):
+        await spa._monitor()
+    assert delays == [1, 2, 1]

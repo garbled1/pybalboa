@@ -468,6 +468,12 @@ class SpaClient(EventMixin):
             )
             return False
 
+        # Stop the previous listener and close any connection left behind, so
+        # the old listener can't pick up the new reader and the old writer
+        # isn't leaked.
+        await cancel_task(self._listener)
+        await self._close_writer()
+
         _LOGGER.debug("%s -- establishing connection", self._host)
         try:
             self._reader, self._writer = await asyncio.wait_for(
@@ -484,25 +490,29 @@ class SpaClient(EventMixin):
                 return False
             self._listener = asyncio.ensure_future(self._start_listener())
             asyncio.ensure_future(self.request_all_configuration(True))
-            await cancel_task(self._connection_monitor)
-
-            async def _monitor() -> None:
-                attempt = 0
-                while not self._disconnect:
-                    while self.connected:
-                        await asyncio.sleep(1)
-                    if not await self._connect():
-                        await asyncio.sleep(
-                            min(
-                                self._backoff_initial * (self._backoff_factor**attempt)
-                                + uniform(0, 1),
-                                self._backoff_max,
-                            )
-                        )
-                        attempt += 1
-
-            self._connection_monitor = asyncio.ensure_future(_monitor())
+            # Reconnects are started by the monitor itself, so keep a running
+            # monitor rather than replacing it; one is started only if none is.
+            if self._connection_monitor is None or self._connection_monitor.done():
+                self._connection_monitor = asyncio.ensure_future(self._monitor())
         return self.connected
+
+    async def _monitor(self) -> None:
+        """Reconnect whenever the connection drops, until disconnected."""
+        attempt = 0
+        while not self._disconnect:
+            while self.connected:
+                await asyncio.sleep(1)
+            if await self._connect():
+                attempt = 0  # start backoff over for the next outage
+                continue
+            await asyncio.sleep(
+                min(
+                    self._backoff_initial * (self._backoff_factor**attempt)
+                    + uniform(0, 1),
+                    self._backoff_max,
+                )
+            )
+            attempt += 1
 
     async def _await_first_frame(self) -> bool:
         """Read one frame before declaring the connection healthy.
@@ -531,14 +541,14 @@ class SpaClient(EventMixin):
                 timeout,
                 err,
             )
-            await self._teardown_zombie()
+            await self._close_writer()
             return False
         _LOGGER.debug("%s -- first frame received", self._host)
         self._process_message(data)
         return True
 
-    async def _teardown_zombie(self) -> None:
-        """Close a connection that never produced a valid spa frame."""
+    async def _close_writer(self) -> None:
+        """Close the current connection, if any, and clear the reader and writer."""
         writer = self._writer
         self._reader = self._writer = None
         if writer is None:
@@ -546,22 +556,18 @@ class SpaClient(EventMixin):
         try:
             writer.close()
             await writer.wait_closed()
-        except Exception:  # pylint: disable=broad-except # noqa: BLE001
-            _LOGGER.debug("%s -- ignored error closing zombie socket", self._host)
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.debug(
+                "%s -- ignored error closing connection", self._host, exc_info=True
+            )
 
     async def disconnect(self) -> None:
         """Disconnect from the spa."""
         _LOGGER.debug("%s -- disconnect requested", self._host)
         self._disconnect = True
         await cancel_task(self._connection_monitor)
-        if self._writer is not None:
-            self._writer.close()
-            try:
-                await self._writer.wait_closed()
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unknown exception while waiting for disconnect")
+        await self._close_writer()
         await cancel_task(self._listener)
-        self._reader = self._writer = None
         _LOGGER.debug("%s -- disconnected", self._host)
 
     async def _start_listener(self) -> None:
@@ -598,7 +604,7 @@ class SpaClient(EventMixin):
                             silent_windows,
                             timeout,
                         )
-                        await self._teardown_zombie()
+                        await self._close_writer()
                         break
                 continue
             except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
