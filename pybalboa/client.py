@@ -9,6 +9,7 @@ from datetime import datetime, time, timedelta
 from random import uniform
 from typing import Any, Self, TypeVar, cast
 
+from .chromazone import Chromazone
 from .control import EVENT_UPDATE, EventMixin, FaultLog, HeatModeSpaControl, SpaControl
 from .discovery import async_discover
 from .enums import (
@@ -49,6 +50,13 @@ DEFAULT_PORT = 4257
 MESSAGE_DELIMETER_BYTE = b"~"
 MESSAGE_DELIMETER = MESSAGE_DELIMETER_BYTE[0]
 MESSAGE_SEND = [0x0A, 0xBF]
+
+# Chromazone configuration/palette requests: on every connection, first on the
+# first 0x32 status, then again for any part not received on this connection
+# every CHROMAZONE_REQUEST_INTERVAL status messages (about one a second), at most
+# CHROMAZONE_REQUEST_ATTEMPTS times per connection
+CHROMAZONE_REQUEST_INTERVAL = 5
+CHROMAZONE_REQUEST_ATTEMPTS = 3
 
 ACCESSIBILITY_TYPE_MAP = {
     16: AccessibilityType.PUMP_LIGHT,
@@ -182,6 +190,10 @@ class SpaClient(EventMixin):
 
         # status update
         self._accessibility_type: AccessibilityType = AccessibilityType.NONE
+        self._chromazone: Chromazone | None = None
+        self._chromazone_status_count = 0
+        self._chromazone_request_attempts = 0
+        self._chromazone_received: set[MessageType] = set()
         self._filter_cycle_1_running: bool = False
         self._filter_cycle_2_running: bool = False
         self._heat_state: HeatState = HeatState.OFF
@@ -439,6 +451,11 @@ class SpaClient(EventMixin):
         ]
 
     @property
+    def chromazone(self) -> Chromazone | None:
+        """Return the Chromazone lighting, or None if the spa hasn't reported any."""
+        return self._chromazone
+
+    @property
     def configuration_loaded(self) -> bool:
         """Return `True` if the configuration is loaded."""
         return self._configuration_loaded.is_set()
@@ -507,6 +524,10 @@ class SpaClient(EventMixin):
             _LOGGER.error("%s ## error connecting: %s", self._host, ex)
         else:
             _LOGGER.debug("%s -- connected", self._host)
+            # before the first frame, which may already be a Chromazone status
+            self._chromazone_status_count = 0
+            self._chromazone_request_attempts = 0
+            self._chromazone_received = set()  # ask again: may have changed
             if self._require_first_frame:
                 try:
                     if not await self._await_first_frame():
@@ -702,6 +723,55 @@ class SpaClient(EventMixin):
             self._parse_setup_parameters(data)
         elif message_type == MessageType.SYSTEM_INFORMATION:
             self._parse_system_information(data)
+        elif message_type in (
+            MessageType.CHROMAZONE_STATUS,
+            MessageType.CHROMAZONE_CONFIGURATION,
+            MessageType.CHROMAZONE_PALETTE,
+        ):
+            self._process_chromazone(message_type, data)
+
+    def _process_chromazone(self, message_type: MessageType, data: bytes) -> None:
+        """Process a Chromazone message; Chromazone exists once one arrives."""
+        if (chromazone := self._chromazone) is None:
+            chromazone = self._chromazone = Chromazone(self._host)
+            _LOGGER.debug("%s -- Chromazone lighting detected", self._host)
+        if message_type == MessageType.CHROMAZONE_STATUS:
+            changed = chromazone.update_status(data)
+            self._request_missing_chromazone_parts(chromazone)
+        elif message_type == MessageType.CHROMAZONE_CONFIGURATION:
+            changed = chromazone.update_configuration(data)
+            if chromazone.raw_configuration == data:  # accepted, new or unchanged
+                self._chromazone_received.add(message_type)
+        else:
+            changed = chromazone.update_palette(data)
+            if chromazone.raw_palette == data:
+                self._chromazone_received.add(message_type)
+        if changed:
+            self.emit(EVENT_UPDATE)
+
+    def _request_missing_chromazone_parts(self, chromazone: Chromazone) -> None:
+        """Ask for a missing configuration or palette, paced by status messages.
+
+        Only spas that send Chromazone status are asked. The first request goes
+        out on the first status of each connection, so changes made while
+        disconnected are picked up; a lost reply is asked for again a few status
+        messages later, a limited number of times (some spas never reply). Until
+        a reply arrives, the values from the last connection are kept.
+        """
+        count = self._chromazone_status_count
+        self._chromazone_status_count += 1
+        received = self._chromazone_received
+        configuration = MessageType.CHROMAZONE_CONFIGURATION not in received
+        palette = MessageType.CHROMAZONE_PALETTE not in received
+        if (
+            (configuration or palette)
+            and count % CHROMAZONE_REQUEST_INTERVAL == 0
+            and self._chromazone_request_attempts < CHROMAZONE_REQUEST_ATTEMPTS
+        ):
+            self._chromazone_request_attempts += 1
+            asyncio.ensure_future(
+                self.request_chromazone_configuration(configuration, palette)
+            )
 
     def _parse_device_configuration(self, data: bytes) -> None:
         """Parse a device configuration message.
@@ -994,6 +1064,22 @@ class SpaClient(EventMixin):
             await self.request_filter_cycle()
         if wait and not await self.async_configuration_loaded(3) and self.connected:
             await self.request_all_configuration(wait)
+
+    async def request_chromazone_configuration(
+        self, configuration: bool = True, palette: bool = True
+    ) -> None:
+        """Ask for the Chromazone configuration (0x33) and/or palette (0x34).
+
+        The client does this itself once Chromazone status arrives. Spas with
+        Chromazone reply to these the same way they reply to the topside panel.
+        """
+        parts = [
+            part for part, wanted in ((0x00, configuration), (0x01, palette)) if wanted
+        ]
+        for part in parts:
+            await self.send_message(
+                MessageType.CHROMAZONE_COMMAND, 0x0E, 0x00, part, 0, 0, 0, 0, 0
+            )
 
     async def request_device_configuration(self) -> None:
         """Request the device configuration."""
