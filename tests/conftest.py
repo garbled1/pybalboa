@@ -95,6 +95,30 @@ async def bfbp20s_silent_after(
         yield server
 
 
+@pytest.fixture()
+async def mqbp20ux(
+    spa_server: Callable[[int, str], AsyncGenerator[SpaServer, None]],
+    unused_tcp_port: int,
+) -> AsyncGenerator[SpaServer, None]:
+    """Mock a MQBP20UX spa with Chromazone lighting (zone A colour, B white, C status)."""
+    async for server in spa_server(unused_tcp_port, "mqbp20ux"):
+        yield server
+
+
+@pytest.fixture()
+async def mqbp20ux_status_pro(
+    spa_server: Callable[[int, str], AsyncGenerator[SpaServer, None]],
+    unused_tcp_port: int,
+) -> AsyncGenerator[SpaServer, None]:
+    """Mock a MQBP20UX spa with Chromazone (garbled1/pybalboa#26).
+
+    Zones A and B are off and zone C is a status indicator; it never sent a
+    configuration or palette, so this server doesn't answer those requests.
+    """
+    async for server in spa_server(unused_tcp_port, "mqbp20ux_status_pro"):
+        yield server
+
+
 @pytest.fixture(name="spa_server")
 def spa_server_factory() -> Callable[..., AsyncGenerator[SpaServer, None]]:
     """
@@ -122,6 +146,9 @@ def spa_server_factory() -> Callable[..., AsyncGenerator[SpaServer, None]]:
                 await task
 
     return _factory
+
+
+CHROMAZONE_REQUESTS = {0x00: "chromazone_configuration", 0x01: "chromazone_palette"}
 
 
 class SpaServer:
@@ -162,6 +189,8 @@ class SpaServer:
         self._drop_mode = drop_mode
         self.connections = 0
         self.ready = asyncio.Event()
+        # number of replies to leave out, per message key
+        self.drop_replies: dict[str, int] = {}
 
     async def start_server(self) -> None:
         """Start the async TCP server."""
@@ -225,6 +254,15 @@ class SpaServer:
             message = None
             if message_type == MessageType.STATUS_UPDATE:
                 message = self.messages["status_update"]
+                if chromazone := self.messages.get("chromazone_status"):
+                    message += MESSAGE_DELIMETER_BYTE.hex() * 2 + chromazone
+            elif message_type == MessageType.CHROMAZONE_COMMAND:
+                if data[4] == 0x0E:  # configuration (00) or palette (01) request
+                    key = CHROMAZONE_REQUESTS.get(data[6])
+                    if key and self.drop_replies.get(key, 0):
+                        self.drop_replies[key] -= 1  # simulate a lost reply
+                    elif key:
+                        message = self.messages.get(key)
             elif message_type == MessageType.DEVICE_PRESENT:
                 message = self.messages["module_identification"]
             elif message_type == MessageType.REQUEST:
