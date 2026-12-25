@@ -88,10 +88,10 @@ async def test_configuration_requests_do_not_pile_up(
             most = 0
             deadline = time.monotonic() + 8
             while bfbp20s_dropping.connections < 4 and time.monotonic() < deadline:
-                most = max(most, len(live_tasks("request_all_configuration")))
+                most = max(most, len(live_tasks("_send_initial_requests")))
                 await asyncio.sleep(0.05)
             assert bfbp20s_dropping.connections >= 4
             assert most <= 1, f"{most} configuration-request loops at once"
     finally:
         await asyncio.wait_for(spa.disconnect(), 5)
-    assert not live_tasks("request_all_configuration")
+    assert not live_tasks("_send_initial_requests")
