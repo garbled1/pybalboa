@@ -456,9 +456,13 @@ class SpaClient(EventMixin):
         except TimeoutError:
             return False
 
-    def _check_configuration_loaded(self) -> None:
-        """Return `True` if the spa is fully configured."""
-        if all(
+    def _is_configured(self) -> bool:
+        """Return `True` once everything the client needs has been received.
+
+        Hook for subclasses: override it if the spa does not send all of these
+        messages, and call ``_check_configuration_loaded`` when new data arrives.
+        """
+        return all(
             (
                 self._device_configuration_loaded,
                 self._filter_cycle_loaded,
@@ -467,15 +471,37 @@ class SpaClient(EventMixin):
                 self._system_information_loaded,
                 self._previous_status,
             )
-        ):
-            assert self._previous_status
-            self._parse_status_update(self._previous_status, True)
+        )
+
+    def _check_configuration_loaded(self) -> None:
+        """Mark the configuration as loaded if the spa is fully configured."""
+        if self._is_configured():
+            if self._previous_status:
+                self._parse_status_update(self._previous_status, True)
             self._configuration_loaded.set()
 
     async def connect(self) -> bool:
         """Connect to the spa."""
         self._disconnect = False
         return await self._connect()
+
+    async def _open_connection(
+        self,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Open the connection to the spa and return its reader and writer.
+
+        Hook for subclasses: called for every connection, reconnects included,
+        before anything is read or sent.
+        """
+        return await asyncio.open_connection(self._host, self._port)
+
+    async def _send_initial_requests(self) -> None:
+        """Send the requests that follow a new connection.
+
+        Hook for subclasses: runs as a task after every connection, reconnects
+        included, and is cancelled when the connection is replaced or closed.
+        """
+        await self.request_all_configuration(True)
 
     async def _connect(self) -> bool:
         """Connect to the spa."""
@@ -498,7 +524,7 @@ class SpaClient(EventMixin):
         _LOGGER.debug("%s -- establishing connection", self._host)
         try:
             self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self._host, self._port), 10
+                self._open_connection(), 10
             )
         except (ConnectionRefusedError, TimeoutError, OSError) as err:
             msg = "Timed out" if isinstance(err, TimeoutError) else err
@@ -518,7 +544,7 @@ class SpaClient(EventMixin):
                     raise
             self._listener = asyncio.ensure_future(self._start_listener())
             self._configuration_task = asyncio.ensure_future(
-                self.request_all_configuration(True)
+                self._send_initial_requests()
             )
             # Reconnects are started by the monitor itself, so keep a running
             # monitor rather than replacing it; one is started only if none is.
