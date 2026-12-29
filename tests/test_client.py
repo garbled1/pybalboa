@@ -762,3 +762,27 @@ def test_emit_skips_listener_unsubscribed_during_emit() -> None:
     events.emit("update")
 
     assert calls == ["first"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unit", "temperature", "expected"),
+    [
+        # 36.5 °C converted to Fahrenheit is 97.7 °F
+        (TemperatureUnit.FAHRENHEIT, 36.5 * 1.8 + 32, 98),
+        (TemperatureUnit.FAHRENHEIT, 101.0, 101),
+        # 100 °F converted to Celsius is 37.78 °C, sent in half degrees
+        (TemperatureUnit.CELSIUS, (100 - 32) / 1.8, 76),
+        (TemperatureUnit.CELSIUS, 37.5, 75),
+    ],
+)
+async def test_set_temperature_rounds_to_nearest_step(
+    unit: TemperatureUnit, temperature: float, expected: int
+) -> None:
+    """A converted temperature is sent as the nearest step the spa accepts."""
+    spa = SpaClient(HOST)
+    spa._temperature_unit = unit
+    spa._temperature_range = 1
+    with patch.object(spa, "send_message") as send_message:
+        await spa.set_temperature(temperature)
+    send_message.assert_awaited_once_with(MessageType.SET_TEMPERATURE, expected)
