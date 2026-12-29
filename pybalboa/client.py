@@ -1226,7 +1226,7 @@ class SpaClient(EventMixin):
             )
         if self._temperature_unit == TemperatureUnit.CELSIUS:
             temperature *= 2
-        await self.send_message(MessageType.SET_TEMPERATURE, int(temperature))
+        await self.send_message(MessageType.SET_TEMPERATURE, round(temperature))
 
     async def set_temperature_range(self, temperature_range: LowHighRange) -> None:
         """Set the temperature range."""
